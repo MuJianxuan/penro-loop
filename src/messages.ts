@@ -190,19 +190,37 @@ export function replayEdits(state: State, replay?: HostReplay): { ids: string[];
     const node = state.nodes[edit.replacement];
     return node?.text !== undefined && node.hostKey !== undefined;
   });
+  const nativeBySource = new Map<string, Edit[]>();
+  for (const native of activeNative)
+    for (const source of native.sources) {
+      const list = nativeBySource.get(source);
+      if (list) list.push(native);
+      else nativeBySource.set(source, [native]);
+    }
   const skippedByNative = (edit: Edit) => {
     const node = edit.replacement ? state.nodes[edit.replacement] : undefined;
-    return (
-      node?.text !== undefined &&
-      activeNative.some(
-        (native) =>
-          native !== edit &&
-          native.replacement !== edit.replacement &&
-          !native.sources.includes(edit.replacement!) &&
-          edit.sources.some((source) => native.sources.includes(source)),
-      )
-    );
+    if (node?.text === undefined && edit.replacement !== null) return false;
+    const nativeEdit = node?.hostKey !== undefined;
+    for (const source of edit.sources) {
+      const natives = nativeBySource.get(source);
+      if (!natives) continue;
+      for (const native of natives) {
+        if (native === edit) continue;
+        if (native.replacement === edit.replacement) continue;
+        if (edit.replacement && native.sources.includes(edit.replacement)) continue;
+        if (nativeEdit && native.order <= edit.order) continue;
+        return true;
+      }
+    }
+    return false;
   };
+  const batches = new Map<string, Edit[]>();
+  for (const edit of state.edits) {
+    if (edit.batch === undefined) continue;
+    const list = batches.get(edit.batch);
+    if (list) list.push(edit);
+    else batches.set(edit.batch, [edit]);
+  }
   const completeInFlow = (preFlow: string[], edit: Edit): boolean => {
     if (!editAllowed(edit, ctx) || skippedByNative(edit)) return false;
     if (ctx?.strict && edit.target && !preFlow.includes(edit.target)) return false;
@@ -219,7 +237,7 @@ export function replayEdits(state: State, replay?: HostReplay): { ids: string[];
     if (edit.batch !== undefined && ctx?.strict) {
       if (seenBatches.has(edit.batch)) continue;
       seenBatches.add(edit.batch);
-      const members = state.edits.filter((candidate) => candidate.batch === edit.batch);
+      const members = batches.get(edit.batch)!;
       const preFlow = [...flow];
       if (!members.length || !members.every((member) => completeInFlow(preFlow, member))) continue;
       for (const member of members) {

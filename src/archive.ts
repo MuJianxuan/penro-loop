@@ -160,7 +160,7 @@ function joinAnchors(anchors: string[]): string {
   return Array.from(uniq.join(' | ')).slice(0, 76).join('');
 }
 
-import type { Runtime, Change } from './runtime.ts';
+import type { Runtime, Change, PreparedReplace } from './runtime.ts';
 import { refreshOrganization } from './readable.ts';
 import { selectRange } from './messages.ts';
 
@@ -201,14 +201,20 @@ function inherited(group: Group, root: string, prefix: string): Entry[] {
   });
 }
 
-export function replaceRanges(
+export type PreparedRanges = {
+  prepared: PreparedReplace;
+  artifacts: Array<{ path: string; body: string }>;
+  correction: boolean;
+};
+
+export function prepareRanges(
   core: Runtime,
   prefix: string,
   changes: Replacement[],
   callId: string | undefined,
   measure: (chosen: Group[], text: string | null) => void,
   preset: Preset = resolvePreset(),
-) {
+): PreparedRanges {
   if (!Array.isArray(changes) || !changes.length) throw Error('No selected changes');
   const root = core.storage.directory,
     groups = core.view(),
@@ -270,7 +276,11 @@ export function replaceRanges(
   });
   if (preset === 'experimental' && validated.some((v) => v.correction)) {
     if (validated.length !== 1) throw Error('Append one correction at a time');
-    return core.appendCorrection(validated[0].base.start_id, validated[0].text!, callId);
+    return {
+      prepared: core.prepareCorrection(validated[0].base.start_id, validated[0].text!, callId),
+      artifacts: [],
+      correction: true,
+    };
   }
   if (preset === 'paper-v1') {
     for (const { chosen, text } of validated) measure(chosen, text);
@@ -360,42 +370,55 @@ export function replaceRanges(
     flush();
     return items;
   }
-  const created: string[] = [];
-  const beforeVersions = new Set(core.history());
+  const artifacts: Array<{ path: string; body: string }> = [];
   const primary = validated.findIndex((v) => v.text !== null);
   const deleted = primary < 0 ? [] : validated.flatMap((v) => (v.text === null ? spans(v.chosen) : []));
-  try {
-    const edits: Change[] = validated.map(({ chosen, text, base, override }, index) => {
-      if (text === null) {
-        if (preset !== 'paper-v1') measure(chosen, null);
-        return { ...base, replacement_file: null };
+  const edits: Change[] = validated.map(({ chosen, text, base, override }, index) => {
+    if (text === null) {
+      if (preset !== 'paper-v1') measure(chosen, null);
+      return { ...base, replacement_file: null };
+    }
+    const entries = spans(chosen);
+    if (index === primary) entries.push(...deleted);
+    const directory = catalog(root, core.nextSummaryId(index), entries, prefix, (path, body) => {
+      if (existsSync(path)) {
+        if (readFileSync(path, 'utf8') !== body) throw Error('Immutable artifact collision: ' + path);
+        return;
       }
-      const entries = spans(chosen);
-      if (index === primary) entries.push(...deleted);
-      const directory = catalog(root, core.nextSummaryId(index), entries, prefix, (path, body) => {
-        const exists = existsSync(path);
-        fixed(path, body);
-        if (!exists) created.push(path);
-      }).text;
-      const markdown = text + (directory ? '\n' + directory : '');
-      // Measure the retained directory too, before publishing the edit.
-      if (preset !== 'paper-v1') measure(chosen, markdown);
-      // A non-adjacent fold can transfer text and index entries from deleted spans.
-      const transferred = index === primary && preset === 'experimental'
-        ? validated.filter(v => v.text === null).flatMap(v => v.chosen)
-            .reduce((sum, group) => sum + estimateNodeTokens(group), 0)
-        : 0;
-      if (preset === 'experimental' && chosen.length === 1 && chosen[0].text !== undefined && !override &&
-          tokens(markdown) >= tokens(chosen[0].text) + transferred)
-        throw Error('No summary reduction. Append with correction: true or explicitly rewrite with override: true.');
-      return { ...base, replacement_markdown: markdown };
-    });
-    if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
-    return core.replace(edits, undefined, callId, '', false, false);
+      artifacts.push({ path, body });
+    }).text;
+    const markdown = text + (directory ? '\n' + directory : '');
+    // Measure the retained directory too, before publishing the edit.
+    if (preset !== 'paper-v1') measure(chosen, markdown);
+    // A non-adjacent fold can transfer text and index entries from deleted spans.
+    const transferred = index === primary && preset === 'experimental'
+      ? validated.filter(v => v.text === null).flatMap(v => v.chosen)
+          .reduce((sum, group) => sum + estimateNodeTokens(group), 0)
+      : 0;
+    if (preset === 'experimental' && chosen.length === 1 && chosen[0].text !== undefined && !override &&
+        tokens(markdown) >= tokens(chosen[0].text) + transferred)
+      throw Error('No summary reduction. Append with correction: true or explicitly rewrite with override: true.');
+    return { ...base, replacement_markdown: markdown };
+  });
+  if (callId) edits.push({ start_id: self!.id, end_id: '@end', replacement_file: null });
+  return { prepared: core.prepare(edits, undefined, undefined, callId, '', false, false), artifacts, correction: false };
+}
+
+export function commitRanges(core: Runtime, plan: PreparedRanges) {
+  const written: string[] = [];
+  const beforeVersions = new Set(core.history());
+  try {
+    core.assertPrepared(plan.prepared);
+    for (const { path, body } of plan.artifacts) {
+      const existed = existsSync(path);
+      fixed(path, body);
+      if (!existed) written.push(path);
+    }
+    return core.commitPrepared(plan.prepared);
   } catch (error) {
-    const committedNow = core.history().some((v) => !beforeVersions.has(v));
-    if (!core.isPoisoned() && !committedNow) {
-      for (const path of created) {
+    const committed = core.history().some((version) => !beforeVersions.has(version));
+    if (!committed) {
+      for (const path of written) {
         try { unlinkSync(path); } catch {}
       }
     }

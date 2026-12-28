@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { currentIds, replayEdits, type HostReplay, type State } from './messages.ts';
 import type { Storage } from './storage.ts';
 
@@ -45,7 +46,9 @@ export function readPoint(
   if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
 
   if (!point.commit && state.nodes[id].messages) {
-    const prior = storage.historyPoint(id);
+    const { commit: _commit, ...withoutCommit } = state.nodes[id];
+    const expectedKey = createHash('sha256').update(JSON.stringify(withoutCommit)).digest('hex');
+    const prior = storage.historyPoint(id, expectedKey);
     if (!prior) throw new Error(`No historical position for message: ${id}`);
     state = prior;
   } else if (!point.commit) {
@@ -69,8 +72,21 @@ export function readPoint(
       for (const source of edit.sources) needed.add(source);
   }
   const last = state.base.findLastIndex((source) => needed.has(source));
-  state.base = state.base.slice(0, last + 1);
-  state.edits = state.edits.filter((edit) => !edit.insertAfter || (edit.replacement && needed.has(edit.replacement)));
+  const keptBase = state.base.slice(0, last + 1);
+  const removedBase = new Set(state.base.slice(last + 1));
+  state.base = keptBase;
+  const produced = new Set(keptBase);
+  state.edits = state.edits.filter((edit) => {
+    if (edit.insertAfter) {
+      if (!edit.replacement || !needed.has(edit.replacement)) return false;
+      produced.add(edit.replacement);
+      return true;
+    }
+    if (edit.sources.some((source) => removedBase.has(source))) return false;
+    if (edit.sources.length && !edit.sources.every((source) => produced.has(source))) return false;
+    if (edit.replacement) produced.add(edit.replacement);
+    return true;
+  });
   const selected = retainedState(state, pointReplay);
   const selectedIds = currentIds(selected, pointReplay);
   if (selectedIds.length !== prefix.length || selectedIds.some((node, i) => node !== prefix[i]))

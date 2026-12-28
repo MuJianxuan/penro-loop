@@ -286,20 +286,39 @@ function resultText(message: Host): string {
 function validateReceipts(core: PenroLoop, messages: AgentMessage[], toolName = 'penro_context'): Set<string> {
   const valid = new Set<string>();
   const receipts = core.receipts;
-  for (const callId of Object.keys(receipts)) {
-    const calls: { message: AgentMessage; call: Host }[] = [];
-    const results: Host[] = [];
-    for (const message of messages) {
-      if (message?.role === 'assistant') {
-        for (const block of blocks(message))
-          if (block?.type === 'toolCall' && block.id === callId) calls.push({ message, call: block });
+  const wanted = new Set(Object.keys(receipts));
+  if (!wanted.size) return valid;
+  const callsById = new Map<string, { call: Host; toolCalls: number }[]>();
+  const resultsById = new Map<string, { result: Host; text: string }[]>();
+  for (const message of messages) {
+    if (message?.role === 'assistant') {
+      const parts = blocks(message);
+      let toolCalls = 0;
+      for (const block of parts) if (block?.type === 'toolCall') toolCalls++;
+      if (!toolCalls) continue;
+      for (const block of parts) {
+        if (block?.type !== 'toolCall' || typeof block.id !== 'string') continue;
+        const id = block.id;
+        if (!wanted.has(id)) continue;
+        const list = callsById.get(id);
+        if (list) list.push({ call: block, toolCalls });
+        else callsById.set(id, [{ call: block, toolCalls }]);
       }
-      if (message?.role === 'toolResult' && message.toolCallId === callId) results.push(message);
+    } else if (message?.role === 'toolResult' && typeof message.toolCallId === 'string') {
+      const id = message.toolCallId;
+      if (!wanted.has(id)) continue;
+      const entry = { result: message, text: resultText(message).trim() };
+      const list = resultsById.get(id);
+      if (list) list.push(entry);
+      else resultsById.set(id, [entry]);
     }
+  }
+  for (const callId of wanted) {
+    const calls = callsById.get(callId) ?? [];
+    const results = resultsById.get(callId) ?? [];
     if (calls.length !== 1 || results.length !== 1) continue;
-    const { message: assistant, call } = calls[0];
-    if (call.name !== toolName) continue;
-    if (blocks(assistant).filter((block) => block?.type === 'toolCall').length !== 1) continue;
+    const { call, toolCalls } = calls[0];
+    if (call.name !== toolName || toolCalls !== 1) continue;
     let args: Host | undefined;
     try {
       args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
@@ -310,7 +329,7 @@ function validateReceipts(core: PenroLoop, messages: AgentMessage[], toolName = 
     const commit = core.receiptCommit(callId);
     if (!commit) continue;
     if (!core.receiptActive(callId)) continue;
-    const result = results[0];
+    const { result, text } = results[0];
     if (result.isError === true) continue;
     const details =
       result.details && typeof result.details === 'object' ? (result.details as Host) : undefined;
@@ -319,7 +338,6 @@ function validateReceipts(core: PenroLoop, messages: AgentMessage[], toolName = 
     if (details?.commit !== undefined && details.commit !== commit) continue;
     if (details?.status !== undefined && details.status !== 'replaced') continue;
     const stored = receipts[callId];
-    const text = resultText(result).trim();
     if (text === '' || text !== stored.trim()) continue;
     valid.add(callId);
   }
@@ -415,6 +433,17 @@ function prepareHostRecords(
   let includePrefix = true;
   if (snap.entries) {
     const sourceMessages = override ?? snap.messages;
+    const overrideSystemPrefix = override
+      ? (() => {
+          const list: AgentMessage[] = [];
+          for (const message of override) {
+            if (message.role !== 'system') break;
+            list.push(message);
+          }
+          return list;
+        })()
+      : undefined;
+    if (overrideSystemPrefix) prefix.push(...overrideSystemPrefix);
     let same = !override || override === snap.messages;
     let prefixBodyCount: number | undefined;
     if (override && !same) {
@@ -447,7 +476,7 @@ function prepareHostRecords(
           const original = entry.messages[index];
           const id = idBase + ':' + index;
           if (original.role === 'system') {
-            if (!seen) prefix.push(original);
+            if (!seen && !overrideSystemPrefix) prefix.push(original);
             continue;
           }
           seen = true;
@@ -500,12 +529,14 @@ function prepareHostRecords(
         ? 'cs:' + String(message.summary ?? '')
         : messageKey(message);
     if (n && m) {
+      const ovKeys = ov.map(keyOf);
+      const slotKeys = slots.map((slot) => keyOf(slot.original));
       if (n * m <= 4_000_000) {
         const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
         for (let i = n - 1; i >= 0; i--) {
           for (let j = m - 1; j >= 0; j--) {
             dp[i][j] =
-              keyOf(ov[i]) === keyOf(slots[j].original)
+              ovKeys[i] === slotKeys[j]
                 ? dp[i + 1][j + 1] + 1
                 : Math.max(dp[i + 1][j], dp[i][j + 1]);
           }
@@ -513,7 +544,7 @@ function prepareHostRecords(
         let i = 0,
           j = 0;
         while (i < n && j < m) {
-          if (keyOf(ov[i]) === keyOf(slots[j].original)) {
+          if (ovKeys[i] === slotKeys[j]) {
             matched[i] = slots[j].id;
             i++;
             j++;
@@ -523,7 +554,7 @@ function prepareHostRecords(
       } else {
         let j = 0;
         for (let i = 0; i < n && j < m; i++) {
-          while (j < m && keyOf(ov[i]) !== keyOf(slots[j].original)) j++;
+          while (j < m && ovKeys[i] !== slotKeys[j]) j++;
           if (j < m) {
             matched[i] = slots[j].id;
             j++;

@@ -7,10 +7,10 @@ import { catalog, fixed, type Entry } from './catalog.ts';
 import { readable } from './structure-view.ts';
 import { Runtime } from './runtime.ts';
 import { Storage } from './storage.ts';
-import type { ContentBlock, HostReplay, Message, MessageContent, Node } from './messages.ts';
+import type { ContentBlock, Edit, HostReplay, Message, MessageContent, Node } from './messages.ts';
 import { protectedRequestIds } from './messages.ts';
 import type { HistoryPoint } from './history.ts';
-import { bindArchive, replaceRanges, type Replacement } from './archive.ts';
+import { bindArchive, prepareRanges, commitRanges, type Replacement, type PreparedRanges } from './archive.ts';
 import { refreshOrganization, currentRows } from './readable.ts';
 import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
@@ -83,6 +83,18 @@ export class PenroLoop {
   private lastCached: number | undefined;
   private compactionSavedTokens = 0;
   private nativeSeen = new Set<string>();
+  private readonly pendingReplaces = new WeakMap<
+    object,
+    {
+      plan: PreparedRanges;
+      before: Node[];
+      newSummaryTokens: number[];
+      sizes: Map<string, number>;
+      changes: Replacement[];
+      correction: boolean;
+      callId?: string;
+    }
+  >();
   constructor(options: ContextOptions) {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
@@ -140,26 +152,30 @@ export class PenroLoop {
 
   /** Raw source messages behind each content edit of a hosted receipt call. */
   get receiptMeta() {
-    return { ...this.runtime.receiptMeta };
+    return this.runtime.receiptMeta;
   }
   private safeRefresh() {
-    try {
-      refreshOrganization(this.runtime);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      this.runtime.reportDegraded(
-        'history.txt',
-        `history.txt projection unavailable at ${resolve(this.runtime.storage.directory, 'history.txt')}: ${reason}. ` +
-          'Committed edits remain active; the readable index will be retried.',
-      );
-    }
+    this.measured(() => {
+      try {
+        refreshOrganization(this.runtime);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.runtime.reportDegraded(
+          'history.txt',
+          `history.txt projection unavailable at ${resolve(this.runtime.storage.directory, 'history.txt')}: ${reason}. ` +
+            'Committed edits remain active; the readable index will be retried.',
+        );
+      }
+    });
   }
   private syncInternal(messages: Message[], consumed?: ReadonlySet<string>) {
-    if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
-      throw Error('Expected unique stable message IDs');
-    const nodes = this.runtime.sync(messages, consumed);
-    this.safeRefresh();
-    return nodes;
+    return this.measured(() => {
+      if (new Set(messages.map((m) => m.id)).size !== messages.length || messages.some((m) => !m.id))
+        throw Error('Expected unique stable message IDs');
+      const nodes = this.runtime.sync(messages, consumed);
+      this.safeRefresh();
+      return nodes;
+    });
   }
   /** Supply the entire ordered host projection with stable IDs, excluding transient notices. */
   sync(messages: Message[]) {
@@ -171,12 +187,16 @@ export class PenroLoop {
     return this.syncInternal(messages, consumed);
   }
   buildForkState(options: { messages: Message[]; host: HostReplay; consumed?: ReadonlySet<string> }): State {
-    return this.runtime.forkProjection({
-      session: this.options.session,
-      messages: options.messages,
-      host: options.host,
-      consumed: options.consumed,
-    });
+    return structuredClone(
+      this.measured(() =>
+        this.runtime.forkProjection({
+          session: this.options.session,
+          messages: options.messages,
+          host: options.host,
+          consumed: options.consumed,
+        }),
+      ),
+    );
   }
   forkFromHost(options: {
     session: string;
@@ -185,6 +205,7 @@ export class PenroLoop {
     host: HostReplay;
     consumed?: ReadonlySet<string>;
   }): void {
+    this.measured(() => {
     const projected = this.runtime.forkProjection({
       session: options.session,
       messages: options.messages,
@@ -297,24 +318,51 @@ export class PenroLoop {
       }
       throw error;
     }
+    });
   }
   /** Literal lookup over complete visible groups. */
   find(queries: string[]) {
     return this.measured(() => searchCurrent(currentRows(this.runtime), queries, this.preset));
   }
-  /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
-  replace(changes: Replacement[], callId?: string) {
+  prepareReplace(changes: Replacement[], callId?: string) {
     return this.measured(() => {
       const before = this.view();
       const newSummaryTokens: number[] = [];
       const sizes = new Map<string, number>();
-      const result = replaceRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
+      const plan = prepareRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
         for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
         if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
       }, this.preset);
-      if (this.preset === 'experimental' && Object.hasOwn(changes[0], 'correction') && changes[0].correction) {
+      const preview = {
+        messages: structuredClone(plan.prepared.messages),
+        commit: plan.prepared.commit,
+        changes: structuredClone(plan.prepared.changes),
+      };
+      this.pendingReplaces.set(preview, {
+        plan,
+        before,
+        newSummaryTokens,
+        sizes,
+        changes: structuredClone(changes),
+        correction: plan.correction,
+        callId,
+      });
+      return preview;
+    });
+  }
+  commitPrepared(prepared: { messages: Node[]; commit: string; changes: Edit[] }) {
+    return this.measured(() => {
+      const pending = this.pendingReplaces.get(prepared);
+      if (!pending) throw new Error('Prepared replacement is stale: unknown or already committed.');
+      this.pendingReplaces.delete(prepared);
+      const { plan, before, newSummaryTokens, sizes, changes, correction, callId } = pending;
+      const result = commitRanges(this.runtime, plan);
+      if (correction) {
         this.safeRefresh();
-        return { ...result, receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id };
+        return {
+          ...result,
+          receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id,
+        };
       }
       const after = new Set(result.messages.map((n) => n.id));
       const removed = before.filter((n) => n.complete && !after.has(n.id));
@@ -341,6 +389,10 @@ export class PenroLoop {
       this.safeRefresh();
       return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
     });
+  }
+  /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
+  replace(changes: Replacement[], callId?: string) {
+    return this.commitPrepared(this.prepareReplace(changes, callId));
   }
   /** Report exactly once per completed inference, before executing any requested tools. */
   recordUsage(usage: Usage) {
@@ -449,18 +501,20 @@ export class PenroLoop {
     return this.runtime.at(point);
   }
   fork(options: Pick<ContextOptions, 'session' | 'directory' | 'workspace'> & { point: HistoryPoint }) {
-    this.runtime.fork(options);
-    const child = new PenroLoop({ ...this.options, ...options, workspaceLink: false });
-    try {
-      refreshOrganization(child.runtime);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      child.runtime.reportDegraded(
-        'history.txt',
-        `history.txt projection unavailable at ${resolve(child.runtime.storage.directory, 'history.txt')}: ${reason}. The readable index will be retried.`,
-      );
-    }
-    return child;
+    return this.measured(() => {
+      this.runtime.fork(options);
+      const child = new PenroLoop({ ...this.options, ...options, workspaceLink: false });
+      try {
+        refreshOrganization(child.runtime);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        child.runtime.reportDegraded(
+          'history.txt',
+          `history.txt projection unavailable at ${resolve(child.runtime.storage.directory, 'history.txt')}: ${reason}. The readable index will be retried.`,
+        );
+      }
+      return child;
+    });
   }
 }
 /** Reassemble neighboring raw units in host order, emitting each shared envelope once. */

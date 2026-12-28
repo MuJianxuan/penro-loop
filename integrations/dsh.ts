@@ -657,29 +657,6 @@ function mapSurfaceSpanForSources(
   return { startSeq: index.order[minPos], endSeq: index.order[maxPos] };
 }
 
-function preflightRequestedChanges(
-  changes: unknown,
-  beforeNodes: readonly Node[],
-  session: Host,
-  state: SessionState,
-  activeCallId: string,
-): void {
-  if (!Array.isArray(changes)) return;
-  const ids = beforeNodes.map((n) => n.id);
-  const index = buildSurfaceIndex(session, state);
-  for (const change of changes) {
-    if (!change || typeof change !== 'object') continue;
-    const startId = (change as Host).start_id;
-    const endId = (change as Host).end_id ?? startId;
-    if (typeof startId !== 'string' || typeof endId !== 'string') continue;
-    const sIdx = ids.indexOf(startId);
-    const eIdx = ids.indexOf(endId);
-    if (sIdx < 0 || eIdx < sIdx) continue; // Let core.replace report its canonical range error.
-    const sources = ids.slice(sIdx, eIdx + 1);
-    mapSurfaceSpanForSources(sources, beforeNodes, session, state, activeCallId, index);
-  }
-}
-
 /** Flush queued DSH surfaceOp replacements safely at agent/pre-step (after tool/result settles). */
 export function flushPendingSurfaceCommit(
   session: Host,
@@ -688,6 +665,12 @@ export function flushPendingSurfaceCommit(
 ): boolean {
   const pending = state.pendingCommit;
   if (!pending) return false;
+  if (!pending.edits.length) {
+    state.pendingCommit = undefined;
+    state.lastNoticeSeq = undefined;
+    persistStateBestEffort(state);
+    return true;
+  }
 
   const initialIndex = buildSurfaceIndex(session, state);
   const resultMsg = initialIndex.msgs.findLast((m) => m.role === 'tool' && String(m.toolCallId) === pending.callId);
@@ -1193,31 +1176,25 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         }
 
         const callId = String(exec.callId);
-        // Preflight DSH surface spans & tool-pair closure BEFORE committing to Penro disk storage.
-        preflightRequestedChanges(input.changes, before, session, state, callId);
-
-        const result = state.core.replace(input.changes, callId);
+        const prepared = state.core.prepareReplace(input.changes, callId);
+        if (!prepared.changes.length) throw Error('Replacement prepared no edits.');
+        const afterById = new Map(prepared.messages.map((n) => [n.id, n]));
+        const surfaceIndex = buildSurfaceIndex(session, state);
+        const mappedEdits: PendingEdit[] = prepared.changes.map((edit) => {
+          const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
+          if (edit.insertAfter) {
+            return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
+          }
+          const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
+          return {
+            startSeq: span.startSeq,
+            endSeq: span.endSeq,
+            replacement: edit.replacement,
+            summaryNode,
+          };
+        });
+        const result = state.core.commitPrepared(prepared);
         updateNodeCounts(state, result.messages);
-        let mappedEdits: PendingEdit[] = [];
-        try {
-          const afterById = new Map(result.messages.map((n) => [n.id, n]));
-          const surfaceIndex = buildSurfaceIndex(session, state);
-          mappedEdits = result.changes.map((edit) => {
-            const summaryNode = edit.replacement ? afterById.get(edit.replacement) : undefined;
-            if (edit.insertAfter) {
-              return { startSeq: -1, endSeq: -1, replacement: edit.replacement, insertAfter: true, summaryNode };
-            }
-            const span = mapSurfaceSpanForSources(edit.sources, before, session, state, callId, surfaceIndex);
-            return {
-              startSeq: span.startSeq,
-              endSeq: span.endSeq,
-              replacement: edit.replacement,
-              summaryNode,
-            };
-          });
-        } catch {
-          mappedEdits = [];
-        }
 
         state.pendingCommit = {
           callId,
