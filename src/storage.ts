@@ -62,6 +62,7 @@ export class Storage {
   readonly directory: string;
   private readonly historyFile: string;
   private facts = new Map<string, Node>();
+  private latestFacts = new Map<string, Node>();
   private originals = new Map<string, string>();
   private saved = new Map<string, Version>();
   private live: Live | undefined;
@@ -70,10 +71,11 @@ export class Storage {
   private adoptSeq = 0;
   private liveSeq = 0;
   private readonly originalSeqs = new Map<string, number>();
+  private readonly originalHistory: Array<{ seq: number; id: string; key: string }> = [];
+  private readonly liveNativeKeys = new Set<string>();
   private readonly knownNodeIds = new Set<string>();
-  private readonly nativeKeys = new Set<string>();
   private readonly adoptedVersions: string[] = [];
-  private readonly timeline: Array<{ version?: Version; live?: Live }> = [];
+  private readonly timeline: Array<{ version?: Version; live?: Live; seq: number }> = [];
   private sequence = 0;
   private lastVersion = 0;
   private maxSeenId = 0;
@@ -84,6 +86,8 @@ export class Storage {
   private stagedOriginals = new Map<string, string>();
   private stagedLive: Live | undefined;
   private cacheWarning: string | undefined;
+  private cacheText: string | undefined;
+  private cacheSession: string | undefined;
 
   constructor(directory: string) {
     this.directory = resolve(directory);
@@ -94,33 +98,29 @@ export class Storage {
       chmodSync(this.historyFile, 0o600);
       this.restoreArchive();
     }
-    if (this.live && this.cacheNeedsRepair(this.live.session)) this.tryPublishCache(this.live.session);
+    if (this.live) this.tryPublishCache(this.live.session);
+  }
+
+  cacheCurrent(session: string): boolean {
+    if (!this.cacheText || this.cacheSession !== session) return false;
+    try {
+      return readFileSync(join(this.directory, 'active.json'), 'utf8') === this.cacheText;
+    } catch {
+      return false;
+    }
   }
 
   hasNativeKey(key: string): boolean {
-    return this.nativeKeys.has(key);
+    return this.allNativeKeys().includes(key);
   }
 
   allNativeKeys(): string[] {
-    return [...this.nativeKeys];
-  }
-
-  private cacheNeedsRepair(session: string): boolean {
-    try {
-      const file = join(this.directory, 'active.json');
-      if (!existsSync(file)) return true;
-      const parsed = JSON.parse(readFileSync(file, 'utf8'));
-      if (
-        parsed?.session !== session ||
-        parsed?.adopted_version !== (this.active ?? null) ||
-        !Array.isArray(parsed?.active_ids)
-      )
-        return true;
-      const expected = currentIds(this.snapshotState(session, false));
-      return JSON.stringify(parsed.active_ids) !== JSON.stringify(expected);
-    } catch {
-      return true;
+    const keys = new Set<string>();
+    for (const id of this.candidateVersions()) {
+      for (const key of this.saved.get(id)?.meta.nativeKeys ?? []) keys.add(key);
     }
+    for (const key of this.liveNativeKeys) keys.add(key);
+    return [...keys];
   }
 
   private corrupt(reason: string): Error {
@@ -204,6 +204,7 @@ export class Storage {
           throw Error(`conflicting fact for key ${event.key}`);
       }
       this.facts.set(event.key, event.node);
+      this.latestFacts.set(event.node.id, event.node);
       this.knownNodeIds.add(event.node.id);
       seenId(event.node.id);
     } else if (event.kind === 'original') {
@@ -212,6 +213,7 @@ export class Storage {
         throw Error(`original ${event.id} references a fact of ${this.facts.get(event.key)!.id}`);
       this.originals.set(event.id, event.key);
       this.originalSeqs.set(event.id, this.sequence);
+      this.originalHistory.push({ seq: this.sequence, id: event.id, key: event.key });
       seenId(event.id);
     } else if (event.kind === 'version') {
       const version = event.value;
@@ -239,9 +241,8 @@ export class Storage {
         }
       }
       this.saved.set(version.id, version);
-      this.timeline.push({ version });
+      this.timeline.push({ version, seq: this.sequence });
       this.lastVersion = Math.max(this.lastVersion, Number(version.id.slice(1)));
-      for (const key of version.meta.nativeKeys ?? []) this.nativeKeys.add(key);
     } else if (event.kind === 'adopt') {
       if (!this.saved.has(event.version)) throw Error(`adopted version ${event.version} is missing`);
       this.active = event.version;
@@ -262,9 +263,9 @@ export class Storage {
       }
       this.live = value;
       this.liveHistory.push(value);
-      this.timeline.push({ live: value });
+      for (const key of value.nativeKeys ?? []) this.liveNativeKeys.add(key);
+      this.timeline.push({ live: value, seq: this.sequence });
       this.liveSeq = this.sequence;
-      for (const key of value.nativeKeys ?? []) this.nativeKeys.add(key);
       for (const id of value.base) seenId(id);
     } else throw Error('unknown archive event');
   }
@@ -314,48 +315,7 @@ export class Storage {
       this.fileLength = before;
       throw thrown;
     }
-    const partial =
-      actual !== undefined &&
-      size !== undefined &&
-      size >= before &&
-      actual.length === size - before &&
-      actual.length < payloadBuffer.length &&
-      payloadBuffer.subarray(0, actual.length).equals(actual);
-    if (partial) {
-      if (size === before) {
-        this.fileLength = before;
-        throw thrown;
-      }
-      const completeEnd = actual!.lastIndexOf(0x0a);
-      if (completeEnd >= 0) {
-        const text = actual!.subarray(0, completeEnd + 1).toString('utf8');
-        const completeLines = text.split('\n').slice(0, -1).filter(Boolean);
-        if (completeLines.some((line) => line.includes('"kind":"adopt"'))) {
-          let committed: Event[] | undefined;
-          try {
-            const parsed = completeLines.map((line) => JSON.parse(line) as Event);
-            if (parsed.some((event) => event.kind === 'adopt')) committed = parsed;
-          } catch {
-            committed = undefined;
-          }
-          if (committed) {
-            try {
-              truncateSync(file, before + completeEnd + 1);
-              if (statSync(file).size !== before + completeEnd + 1)
-                throw new Error('commit boundary size mismatch');
-            } catch (trimError) {
-              this.poisoned = new Error(
-                `Penro Loop archive commit boundary uncertain at ${file}: ${errorText(trimError)}. Stop writing and copy this session directory for recovery.`,
-                { cause: thrown },
-              );
-              throw this.poisoned;
-            }
-            this.fileLength = before + completeEnd + 1;
-            for (const event of committed) this.apply(event, false);
-            return;
-          }
-        }
-      }
+    if (exists) {
       try {
         truncateSync(file, before);
         if (existsSync(file) && statSync(file).size !== before) throw new Error('rollback size mismatch');
@@ -526,6 +486,8 @@ export class Storage {
       this.publishCache(session);
       this.cacheWarning = undefined;
     } catch (error) {
+      this.cacheText = undefined;
+      this.cacheSession = undefined;
       this.cacheWarning =
         `active.json projection unavailable at ${join(this.directory, 'active.json')}: ${errorText(error)}`;
     }
@@ -543,30 +505,42 @@ export class Storage {
     };
     const text = JSON.stringify(value, null, 2) + '\n',
       file = join(this.directory, 'active.json');
-    if (existsSync(file) && readFileSync(file, 'utf8') === text) return;
+    if (existsSync(file) && readFileSync(file, 'utf8') === text) {
+      this.cacheText = text;
+      this.cacheSession = session;
+      return;
+    }
     const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
     try {
       writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
       if (statSync(tmp).size !== Buffer.byteLength(text)) throw new Error('short write of active.json');
       renameSync(tmp, file);
       chmodSync(file, 0o600);
+      this.cacheText = text;
+      this.cacheSession = session;
     } finally {
       try { rmSync(tmp, { force: true }); } catch {}
     }
   }
 
-  commit(candidate: State, _summaries: Node[], _message = 'Replace context'): string {
-    return this.transact(() => {
+  nextVersionId(): string {
+    return `v${String(this.lastVersion + 1).padStart(6, '0')}`;
+  }
+
+  commit(candidate: State, _summaries: Node[], options: { adopt?: boolean } = {}): string {
+    const id = this.nextVersionId();
+    this.transact(() => {
       const refs: Record<string, string> = {};
-      for (const [id, node] of Object.entries(candidate.nodes)) refs[id] = this.remember(node);
+      for (const [nodeId, node] of Object.entries(candidate.nodes)) refs[nodeId] = this.remember(node);
       const { nodes, commit, ...meta } = candidate;
-      const id = `v${String(this.lastVersion + 1).padStart(6, '0')}`;
       this.stageEvent({
         kind: 'version',
         value: { id, parent: this.active, meta: structuredClone(meta), refs },
       });
-      return id;
+      if (options.adopt) this.stageEvent({ kind: 'adopt', version: id });
     });
+    this.tryPublishCache(candidate.session);
+    return id;
   }
 
   activate(commit: string): void {
@@ -600,11 +574,20 @@ export class Storage {
    */
   private recoverLegacyBranches(state: State): void {
     if (!state.strict || !state.edits.some((edit) => !edit.branch)) return;
-    const nodes: Record<string, Node> = { ...state.nodes };
-    for (const node of this.facts.values()) if (!nodes[node.id]) nodes[node.id] = node;
-    const sourceState = { ...state, nodes };
+    const baseNodes: Record<string, Node> = { ...state.nodes };
+    const versions = this.candidateVersions();
+    const adoptedKeys = new Set<string>();
+    for (const id of versions) for (const key of Object.values(this.saved.get(id)!.refs)) adoptedKeys.add(key);
+    for (const [key, node] of this.facts) if (adoptedKeys.has(key) && !baseNodes[node.id]) baseNodes[node.id] = node;
     const proven = new Map<string, string>();
-    for (const version of this.saved.values()) {
+    for (const id of versions) {
+      const version = this.saved.get(id)!;
+      const nodes: Record<string, Node> = { ...baseNodes };
+      for (const [nodeId, key] of Object.entries(version.refs)) {
+        const node = this.facts.get(key);
+        if (node) nodes[nodeId] = node;
+      }
+      const sourceState = { ...state, nodes };
       const branch = version.meta.scope?.branch;
       if (!version.meta.strict || !branch?.length) continue;
       const boundary = version.meta.scope?.boundary ?? branch.at(-1);
@@ -641,6 +624,14 @@ export class Storage {
 
   isPoisoned(): boolean {
     return Boolean(this.poisoned);
+  }
+
+  activeVersion(): string | undefined {
+    return this.active;
+  }
+
+  hasLiveState(): boolean {
+    return Boolean(this.live);
   }
 
   receiptCommit(callId: string): string | undefined {
@@ -700,60 +691,96 @@ export class Storage {
   }
 
   nodeById(id: string): Node | undefined {
-    for (const node of this.facts.values()) if (node.id === id) return structuredClone(node);
-    return undefined;
+    const found = this.latestFacts.get(id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  private keysAt(seq: number, adopted: Set<string>): Map<string, string> {
+    let refs: Record<string, string> = {};
+    for (let i = this.timeline.length - 1; i >= 0; i--) {
+      const entry = this.timeline[i];
+      if (entry.seq <= seq && entry.version && adopted.has(entry.version.id)) {
+        refs = entry.version.refs;
+        break;
+      }
+    }
+    const keys = new Map(Object.entries(refs));
+    for (const item of this.originalHistory) if (item.seq <= seq) keys.set(item.id, item.key);
+    return keys;
+  }
+
+  private stateAt(seq: number, adopted: Set<string>): State | undefined {
+    let index = -1;
+    for (let i = 0; i < this.timeline.length; i++) {
+      const entry = this.timeline[i];
+      if (entry.seq > seq) break;
+      if (entry.live || (entry.version && adopted.has(entry.version.id))) index = i;
+    }
+    if (index < 0) return undefined;
+    const entry = this.timeline[index];
+    let lastVersion: Version | undefined = entry.version;
+    for (let j = index; j >= 0 && !lastVersion; j--) {
+      const candidate = this.timeline[j].version;
+      if (candidate && adopted.has(candidate.id)) lastVersion = candidate;
+    }
+    const meta = lastVersion?.meta;
+    const base = entry.live ? entry.live.base : meta?.base;
+    const session = entry.live?.session ?? meta?.session;
+    if (!base || !session) return undefined;
+    const state: State = {
+      session,
+      nextId: entry.live?.nextId ?? meta?.nextId ?? this.minNextId(),
+      base: [...base],
+      edits: structuredClone(meta?.edits ?? []),
+      nodes: {},
+    };
+    if (entry.live?.strict ?? meta?.strict) state.strict = true;
+    const scope = entry.live ? entry.live.scope : meta?.scope;
+    if (scope) state.scope = structuredClone(scope);
+    if (meta?.receipts) state.receipts = structuredClone(meta.receipts);
+    if (meta?.receiptMeta) state.receiptMeta = structuredClone(meta.receiptMeta);
+    if (meta?.omittedCalls) state.omittedCalls = [...meta.omittedCalls];
+    if (lastVersion) state.commit = lastVersion.id;
+    const keys = this.keysAt(seq, adopted);
+    const keep = new Set<string>();
+    const include = (nid: string): void => {
+      if (keep.has(nid)) return;
+      const key = keys.get(nid);
+      const node = key ? this.facts.get(key) : undefined;
+      if (!node) return;
+      keep.add(nid);
+      state.nodes[nid] = structuredClone(node);
+      node.sources.forEach(include);
+    };
+    state.base.forEach(include);
+    for (const edit of state.edits) {
+      edit.sources.forEach(include);
+      if (edit.replacement) include(edit.replacement);
+    }
+    return state;
   }
 
   /** Reconstruct the earliest persisted moment a raw node was visible on its own branch. */
-  historyPoint(id: string): State | undefined {
-    const byId = new Map<string, Node>();
-    for (const node of this.facts.values()) if (!byId.has(node.id)) byId.set(node.id, node);
-    if (!byId.has(id)) return undefined;
-    for (let i = 0; i < this.timeline.length; i++) {
-      const entry = this.timeline[i];
-      const base = entry.live ? entry.live.base : entry.version!.meta.base;
-      if (!base.includes(id)) continue;
-      let lastVersion: Version | undefined = entry.version;
-      for (let j = entry.version ? i - 1 : i; j >= 0 && !lastVersion; j--) {
-        lastVersion = this.timeline[j].version;
-      }
-      const meta = lastVersion?.meta;
-      const session = entry.live?.session ?? meta?.session;
-      if (!session) continue;
-      const state: State = {
-        session,
-        nextId: entry.live?.nextId ?? meta?.nextId ?? this.minNextId(),
-        base: [...base],
-        edits: structuredClone(meta?.edits ?? []),
-        nodes: {},
-      };
-      if (entry.live?.strict ?? meta?.strict) state.strict = true;
-      const scope = entry.live ? entry.live.scope : meta?.scope;
-      if (scope) state.scope = structuredClone(scope);
-      if (meta?.receipts) state.receipts = structuredClone(meta.receipts);
-      if (meta?.receiptMeta) state.receiptMeta = structuredClone(meta.receiptMeta);
-      if (meta?.omittedCalls) state.omittedCalls = [...meta.omittedCalls];
-      if (lastVersion) state.commit = lastVersion.id;
-      const keep = new Set<string>();
-      const include = (nid: string): void => {
-        if (keep.has(nid)) return;
-        const node = byId.get(nid);
-        if (!node) return;
-        keep.add(nid);
-        state.nodes[nid] = structuredClone(node);
-        node.sources.forEach(include);
-      };
-      state.base.forEach(include);
-      for (const edit of state.edits) {
-        edit.sources.forEach(include);
-        if (edit.replacement) include(edit.replacement);
-      }
+  historyPoint(id: string, expectedKey?: string): State | undefined {
+    const adopted = new Set(this.candidateVersions());
+    const moments = new Set<number>();
+    for (const entry of this.timeline) {
+      if (entry.live || (entry.version && adopted.has(entry.version.id))) moments.add(entry.seq);
+    }
+    for (const item of this.originalHistory) if (item.id === id) moments.add(item.seq);
+    let fallback: State | undefined;
+    for (const seq of [...moments].sort((a, b) => a - b)) {
+      const keys = this.keysAt(seq, adopted);
+      if (!keys.has(id)) continue;
+      const state = this.stateAt(seq, adopted);
+      if (!state || !state.base.includes(id)) continue;
       const pointReplay = state.strict ? { strict: true, scope: state.scope } : undefined;
       if (!replayEdits(state, pointReplay).ids.includes(id)) continue;
       this.recoverLegacyBranches(state);
-      return state;
+      if (expectedKey && keys.get(id) === expectedKey) return state;
+      fallback ??= state;
     }
-    return undefined;
+    return fallback;
   }
 
   baseThrough(id: string, versionId?: string): string[] {

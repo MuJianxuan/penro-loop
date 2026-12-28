@@ -29,6 +29,12 @@ export interface Change {
 
 const hostIdentity = (id: string) => JSON.stringify([id, '']);
 
+export interface PreparedReplace {
+  messages: Node[];
+  commit: string;
+  changes: Edit[];
+}
+
 export class Runtime {
   readonly storage: Storage;
   nextSummaryId(offset: number) {
@@ -39,6 +45,11 @@ export class Runtime {
   private host?: HostReplay;
   private warnings = new Map<string, string>();
   private warned = new Set<string>();
+  private readonly fingerprints = new WeakMap<Node, { raw?: string; canonical?: string }>();
+  private readonly prepared = new WeakMap<
+    object,
+    { commit: string; candidate: State; summaries: Node[]; changeCount: number; expectedActive?: string }
+  >();
 
   constructor(session: string, directory: string, workspace: string) {
     this.storage = new Storage(directory);
@@ -126,11 +137,32 @@ export class Runtime {
           return clean;
         }),
       );
+    const rawKeyOf = (node: Node) => {
+      let cache = this.fingerprints.get(node);
+      if (!cache) {
+        cache = {};
+        this.fingerprints.set(node, cache);
+      }
+      if (cache.raw === undefined) cache.raw = JSON.stringify(node.messages);
+      return cache.raw;
+    };
+    const canonicalOf = (node: Node) => {
+      let cache = this.fingerprints.get(node);
+      if (!cache) {
+        cache = {};
+        this.fingerprints.set(node, cache);
+      }
+      if (cache.canonical === undefined) cache.canonical = canonicalKey(node.messages!);
+      return cache.canonical;
+    };
     const known = new Map<string, string>();
     const canonicalKnown = new Map<string, string>();
     const preference: string[] = [];
+    const preferred = new Set<string>();
     const pushPreference = (id: string) => {
-      if (!preference.includes(id)) preference.push(id);
+      if (preferred.has(id)) return;
+      preferred.add(id);
+      preference.push(id);
     };
     for (const id of visibleIds) pushPreference(id);
     for (const edit of replayResult.edits) {
@@ -141,24 +173,24 @@ export class Runtime {
     for (const id of preference) {
       const node = state.nodes[id];
       if (node?.messages) {
-        const key = JSON.stringify(node.messages);
+        const key = rawKeyOf(node);
         if (!known.has(key)) known.set(key, id);
       }
     }
     for (const node of Object.values(state.nodes)) {
       if (!node.messages) continue;
-      const key = JSON.stringify(node.messages);
+      const key = rawKeyOf(node);
       if (!known.has(key)) known.set(key, node.id);
     }
     for (const id of preference) {
       const node = state.nodes[id];
       if (!node?.messages) continue;
-      const key = canonicalKey(node.messages);
+      const key = canonicalOf(node);
       if (!canonicalKnown.has(key)) canonicalKnown.set(key, id);
     }
     for (const node of Object.values(state.nodes)) {
       if (!node.messages) continue;
-      const key = canonicalKey(node.messages);
+      const key = canonicalOf(node);
       if (!canonicalKnown.has(key)) canonicalKnown.set(key, node.id);
     }
     const covered = new Set<string>();
@@ -178,15 +210,25 @@ export class Runtime {
       const key = JSON.stringify(group);
       let id = known.get(key) ?? canonicalKnown.get(canonicalKey(group));
       if (!id) {
-        const prefix = visibleIds
-          .map((nodeId) => state.nodes[nodeId])
-          .find(
-            (node) =>
+        let prefix: Node | undefined;
+        const seenCandidates = new Set<string>();
+        for (const list of [visibleIds, state.base, Object.keys(state.nodes)]) {
+          for (const nodeId of list) {
+            if (seenCandidates.has(nodeId)) continue;
+            seenCandidates.add(nodeId);
+            const node = state.nodes[nodeId];
+            if (
               node?.messages &&
               node.complete === false &&
               node.messages.length < group.length &&
-              node.messages.every((message, index) => JSON.stringify(message) === JSON.stringify(group[index])),
-          );
+              node.messages.every((message, index) => JSON.stringify(message) === JSON.stringify(group[index]))
+            ) {
+              prefix = node;
+              break;
+            }
+          }
+          if (prefix) break;
+        }
         if (prefix) {
           id = prefix.id;
           const upgraded: Node = {
@@ -221,14 +263,22 @@ export class Runtime {
       const metaChanged =
         (strict && !state.strict) ||
         JSON.stringify(scope ?? null) !== JSON.stringify(state.scope ?? null);
-      const nextState: State = metaChanged
-        ? { ...state, strict: strict || state.strict, scope }
-        : state;
-      if (nextState.nativeKeys?.length) nextState.nativeKeys = [...new Set([...nextState.nativeKeys, ...nativeKeys])];
-      else if (nativeKeys.length) nextState.nativeKeys = nativeKeys;
-      this.state = nextState;
-      this.storage.publish(nextState);
-      this.collectStorageIssue();
+      let nextState: State = metaChanged ? { ...state, strict: strict || state.strict, scope } : state;
+      const merged = [...new Set([...(nextState.nativeKeys ?? []), ...nativeKeys])];
+      const previous = state.nativeKeys ?? [];
+      const nativeChanged =
+        merged.length !== previous.length || merged.some((key, index) => key !== previous[index]);
+      if (nativeChanged && merged.length) nextState = { ...nextState, nativeKeys: merged };
+      if (
+        metaChanged ||
+        nativeChanged ||
+        !this.storage.hasLiveState() ||
+        !this.storage.cacheCurrent(nextState.session)
+      ) {
+        this.state = nextState;
+        this.storage.publish(nextState);
+        this.collectStorageIssue();
+      }
       return this.viewOf(this.state, replay);
     }
     const candidate: State = {
@@ -249,20 +299,21 @@ export class Runtime {
   }
 
   /** Anchor the correction at the current tail, leaving earlier summaries byte-for-byte intact. */
-  appendCorrection(target: string, text: string, callId?: string) {
+  prepareCorrection(target: string, text: string, callId?: string): PreparedReplace {
     const tail = this.view().at(-1);
     if (!tail) throw Error('No correction anchor');
     const body = `Correction to ${target}: ${text}`;
-    // A hosted correction consumes only its own pending call.
-    if (callId) return this.replace(
-      [{ start_id: tail.id, end_id: '@end', replacement_markdown: body }],
-      undefined,
-      callId,
-      '',
-      false,
-      undefined,
-      target,
-    );
+    if (callId)
+      return this.prepare(
+        [{ start_id: tail.id, end_id: '@end', replacement_markdown: body }],
+        undefined,
+        undefined,
+        callId,
+        '',
+        false,
+        undefined,
+        target,
+      );
     if (!tail.complete) throw Error('Finish pending tools before correcting a summary');
     const candidate = structuredClone(this.state);
     candidate.nextId = Math.max(candidate.nextId, this.storage.minNextId());
@@ -285,9 +336,40 @@ export class Runtime {
       candidate.strict = true;
       candidate.scope = replay.scope ? { branch: [...replay.scope.branch], boundary: replay.scope.boundary } : undefined;
     }
-    const commit = this.storage.commit(candidate, [node]);
-    this.adopt(commit);
-    return { messages: this.view(), commit, changes: [edit] };
+    return this.registerPrepared(candidate, [node], [edit], 1);
+  }
+
+  appendCorrection(target: string, text: string, callId?: string) {
+    return this.commitPrepared(this.prepareCorrection(target, text, callId));
+  }
+
+  private commitAdopted(candidate: State, summaries: Node[]): string {
+    const commit = this.storage.commit(candidate, summaries, { adopt: true });
+    const saved = this.storage.readVersion(commit);
+    this.state = saved;
+    if (!this.state.nativeKeys?.length) delete this.state.nativeKeys;
+    this.collectStorageIssue();
+    return commit;
+  }
+
+  private resolvePrepared(prepared: PreparedReplace) {
+    const internal = this.prepared.get(prepared);
+    if (!internal) throw new Error('Prepared replacement is stale: unknown or already committed.');
+    if (internal.commit !== this.storage.nextVersionId() || internal.expectedActive !== this.storage.activeVersion())
+      throw new Error('Prepared replacement is stale: archive state changed before commit.');
+    return internal;
+  }
+
+  assertPrepared(prepared: PreparedReplace): void {
+    this.resolvePrepared(prepared);
+  }
+
+  commitPrepared(prepared: PreparedReplace): { messages: Node[]; commit: string; changes: Edit[] } {
+    const internal = this.resolvePrepared(prepared);
+    this.prepared.delete(prepared);
+    const commit = this.commitAdopted(internal.candidate, internal.summaries);
+    const changes = structuredClone(this.state.edits.slice(-internal.changeCount));
+    return { messages: this.view(), commit, changes };
   }
 
   replace(
@@ -299,7 +381,7 @@ export class Runtime {
     explicitPreparation?: boolean,
     correctionTarget?: string,
   ): { messages: Node[]; commit: string; changes: Edit[] } {
-    const candidate = this.prepare(
+    const prepared = this.prepare(
       changes,
       undefined,
       omittedCall,
@@ -309,8 +391,7 @@ export class Runtime {
       explicitPreparation,
       correctionTarget,
     );
-    this.adopt(candidate.commit);
-    return { messages: this.view(), commit: candidate.commit, changes: candidate.changes };
+    return this.commitPrepared(prepared);
   }
 
   prepare(
@@ -322,7 +403,7 @@ export class Runtime {
     rejectIdenticalSummary = false,
     explicitPreparation?: boolean,
     correctionTarget?: string,
-  ): { messages: Node[]; commit: string; changes: Edit[] } {
+  ): PreparedReplace {
     if (!changes.length)
       throw new Error(
         'Replacement not applied: changes is empty. Provide at least one change. Current context unchanged.',
@@ -486,14 +567,37 @@ export class Runtime {
         batch: batchId,
         ...(businessOrders.length ? { orders: businessOrders } : {}),
       };
-    candidate.nativeKeys = this.storage.allNativeKeys();
-    const commit = this.storage.commit(candidate, summaries);
-    const saved = this.storage.readVersion(commit);
-    return {
-      messages: currentIds(saved).map((id) => ({ ...saved.nodes[id], commit })),
+    const nativeKeys = [...new Set([...(candidate.nativeKeys ?? []), ...this.storage.allNativeKeys()])];
+    if (nativeKeys.length) candidate.nativeKeys = nativeKeys;
+    else delete candidate.nativeKeys;
+    return this.registerPrepared(candidate, summaries, candidate.edits.slice(-changes.length), changes.length);
+  }
+
+  private registerPrepared(
+    candidate: State,
+    summaries: Node[],
+    changes: Edit[],
+    changeCount: number,
+  ): PreparedReplace {
+    const commit = this.storage.nextVersionId();
+    const prepared: PreparedReplace = {
+      messages: structuredClone(
+        currentIds(candidate, this.context()).map((id) => {
+          const node = candidate.nodes[id];
+          return node.text === undefined ? node : { ...node, commit };
+        }),
+      ),
       commit,
-      changes: saved.edits.slice(-changes.length),
+      changes: structuredClone(changes),
     };
+    this.prepared.set(prepared, {
+      commit,
+      candidate,
+      summaries,
+      changeCount,
+      expectedActive: this.storage.activeVersion(),
+    });
+    return prepared;
   }
 
   adopt(commit: string): void {
@@ -505,11 +609,11 @@ export class Runtime {
   }
 
   get receipts(): Readonly<Record<string, string>> {
-    return this.state.receipts ?? {};
+    return { ...(this.state.receipts ?? {}) };
   }
 
   get receiptMeta(): Readonly<Record<string, { branch?: string; target?: string; batch?: string; orders?: number[] }>> {
-    return this.state.receiptMeta ?? {};
+    return structuredClone(this.state.receiptMeta ?? {});
   }
 
   hasNativeKey(key: string): boolean {
@@ -541,11 +645,24 @@ export class Runtime {
     }
     if (!meta?.orders?.length) return true;
     const targetOrders = new Set(meta.orders);
-    const targets = this.state.edits
-      .filter((e) => targetOrders.has(e.order))
-      .map(({ batch: _batch, ...rest }) => rest);
+    if (meta.orders.some((order) => !this.state.edits.some((edit) => edit.order === order))) return false;
+    let lastIndex = -1;
+    const targetBatches = new Set<string>();
+    for (let i = 0; i < this.state.edits.length; i++) {
+      const edit = this.state.edits[i];
+      if (!targetOrders.has(edit.order)) continue;
+      lastIndex = i;
+      if (edit.batch !== undefined) targetBatches.add(edit.batch);
+    }
+    if (lastIndex < 0) return false;
+    const prefix: Edit[] = [];
+    for (let i = 0; i < this.state.edits.length; i++) {
+      const edit = this.state.edits[i];
+      if (i <= lastIndex || (edit.batch !== undefined && targetBatches.has(edit.batch))) prefix.push(edit);
+    }
+    const targets = prefix.filter((edit) => targetOrders.has(edit.order));
     if (targets.length !== meta.orders.length) return false;
-    const replayed = replayEdits({ ...this.state, edits: targets }, replay);
+    const replayed = replayEdits({ ...this.state, edits: prefix }, replay);
     const appliedOrders = new Set(replayed.edits.map((e) => e.order));
     const visibleIds = new Set(replayed.ids);
     return targets.every(
@@ -664,18 +781,34 @@ export class Runtime {
       return false;
     const prefixSet = new Set(saved.prefixIds);
     const retained = new Set((saved.retainedIds ?? []).map(hostIdentity));
+    const sourceCache = new Map<string, Message[]>();
+    const expandedSources = (baseId: string) => {
+      let cached = sourceCache.get(baseId);
+      if (!cached) {
+        cached = sourceMessages(state, baseId);
+        sourceCache.set(baseId, cached);
+      }
+      return cached;
+    };
+    const slotCache = new Map<string, string[][] | undefined>();
     const slotOptions = (baseId: string): string[][] | undefined => {
+      if (slotCache.has(baseId)) return slotCache.get(baseId);
       const node = state.nodes[baseId];
-      if (!node) return undefined;
-      if (node.text === undefined)
-        return [node.messages!.filter((m) => m.role !== 'system').map((m) => m.id)];
-      const options: string[][] = [];
-      if (node.hostKey) options.push([node.hostKey]);
-      const expanded = sourceMessages(state, baseId)
-        .filter((m) => m.role !== 'system')
-        .map((m) => m.id);
-      if (expanded.length) options.push(expanded);
-      return options.length ? options : [[]];
+      let result: string[][] | undefined;
+      if (!node) result = undefined;
+      else if (node.text === undefined)
+        result = [node.messages!.filter((m) => m.role !== 'system').map((m) => m.id)];
+      else {
+        const options: string[][] = [];
+        if (node.hostKey) options.push([node.hostKey]);
+        const expanded = expandedSources(baseId)
+          .filter((m) => m.role !== 'system')
+          .map((m) => m.id);
+        if (expanded.length) options.push(expanded);
+        result = options.length ? options : [[]];
+      }
+      slotCache.set(baseId, result);
+      return result;
     };
     const total = saved.prefixIds.length;
     const baseIds = state.base;
@@ -729,9 +862,8 @@ export class Runtime {
     const matchedBaseIds = matchFrom(0, 0);
     if (!matchedBaseIds || !matchedBaseIds.length) return false;
     const basePrefixIds = matchedBaseIds;
-    const basePrefixSet = new Set(basePrefixIds);
     for (const id of basePrefixIds) {
-      for (const source of sourceMessages(state, id))
+      for (const source of expandedSources(id))
         if (retained.has(messageIdentity(source))) return false;
     }
     const boundary = strict
@@ -756,9 +888,6 @@ export class Runtime {
       complete: true,
       hostKey: saved.key,
     };
-    candidate.edits = state.edits.filter(
-      (edit) => !edit.sources.some((source) => basePrefixSet.has(source)),
-    );
     const edit: Edit = { sources: [...basePrefixIds], replacement: id, order };
     if (boundary) edit.branch = boundary;
     candidate.edits.push(edit);
@@ -775,8 +904,7 @@ export class Runtime {
           boundary: saved.branch ?? replay.scope.boundary,
         };
     }
-    const commit = this.storage.commit(candidate, [candidate.nodes[id]]);
-    this.adopt(commit);
+    this.commitAdopted(candidate, [candidate.nodes[id]]);
     return true;
   }
 
@@ -887,14 +1015,17 @@ export class Runtime {
       } else addNode(id);
       base.push(id);
     }
-    let flow = [...base];
-    const edits: Edit[] = [];
-    for (const edit of state.edits) {
-      if (!editAllowed(edit, replay)) continue;
-      const next = currentIds({ ...state, nodes: {}, base: flow, edits: [edit] }, replay);
-      if (next.length === flow.length && next.every((id, i) => id === flow[i])) continue;
-      flow = next;
-      edits.push(edit);
+    const trial: State = {
+      ...state,
+      base: [...base],
+      nodes: { ...state.nodes, ...candidateNodes },
+      edits: state.edits,
+      strict: true,
+      scope,
+    };
+    const replayed = replayEdits(trial, replay);
+    const edits = replayed.edits;
+    for (const edit of edits) {
       for (const source of edit.sources) addNode(source);
       if (edit.replacement) addNode(edit.replacement);
     }
@@ -911,19 +1042,29 @@ export class Runtime {
       Object.entries(state.receiptMeta ?? {}).filter(([call]) => calls.has(call)),
     );
     const omittedCalls = state.omittedCalls?.filter((call) => calls.has(call));
-    const { origin: _origin, ...rest } = state;
+    const {
+      origin: _origin,
+      nodes: _nodes,
+      base: _base,
+      edits: _edits,
+      receipts: _receipts,
+      receiptMeta: _receiptMeta,
+      omittedCalls: _omittedCalls,
+      scope: _scope,
+      ...rest
+    } = state;
     return {
-      ...rest,
+      ...structuredClone(rest),
       session: options.session,
-      base,
-      edits,
-      nodes: finalNodes,
+      base: [...base],
+      edits: structuredClone(edits),
+      nodes: structuredClone(finalNodes),
       nextId,
       strict: true,
-      scope,
-      receipts,
-      receiptMeta,
-      omittedCalls,
+      scope: structuredClone(scope),
+      receipts: structuredClone(receipts),
+      receiptMeta: structuredClone(receiptMeta),
+      omittedCalls: omittedCalls ? [...omittedCalls] : undefined,
     };
   }
 }
