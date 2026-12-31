@@ -1,19 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { session as tmpSession } from './session.ts';
 import { createDshPlugin, observeUsage, publicMessage } from '../integrations/dsh.ts';
-import type { PenroLoop } from '../src/spi.ts';
+import { PenroLoop, sessionDirectory } from '../src/spi.ts';
 
 type AnyObj = Record<string, any>;
 
 /** Minimal faithful DSH v0.3 Session enforcing surfaceOp, sourceEventSeqs, and non-reentrant append. */
 class FakeDshSession {
   readonly id: string;
-  readonly header: { id: string; cwd: string };
+  readonly header: { id: string; cwd: string; createdAt: number; version: number; isSeeded: boolean };
+  readonly firstLiveSeq: number;
+  readonly firstLifecycleSeq: number;
+  readonly inheritedEventCount: number;
+  batchAppends = 0;
   private readonly events: AnyObj[] = [];
   private surfaceNodes: number[] = [];
   private publishing = false;
@@ -25,12 +29,14 @@ class FakeDshSession {
     cwd: string,
     onAppend: (session: FakeDshSession, event: AnyObj) => void,
     contextWindow = 128000,
-    model = 'gpt-6-astra',
+    inheritedEventCount = 0,
   ) {
     this.id = id;
-    this.header = { id, cwd };
+    this.header = { id, cwd, createdAt: Date.now(), version: 4, isSeeded: inheritedEventCount > 0 };
+    this.inheritedEventCount = inheritedEventCount;
+    this.firstLiveSeq = this.firstLifecycleSeq = inheritedEventCount;
     this.onAppend = onAppend;
-    this.reqContext = { provider: 'mock', model, contextWindow };
+    this.reqContext = { provider: 'mock', model: 'gpt-6-astra', contextWindow };
   }
 
   get surface() {
@@ -45,45 +51,62 @@ class FakeDshSession {
     return this.reqContext ? { config: { provider: this.reqContext.provider, model: this.reqContext.model } } : undefined;
   }
 
-  async readEvents() {
-    return [...this.events];
+  get seq() {
+    return this.events.length;
+  }
+
+  isOwnSeq(seq: number) {
+    return seq >= this.inheritedEventCount && seq < this.events.length;
+  }
+
+  async readEvents(from = 0, to = this.events.length) {
+    return this.events.slice(from, to);
   }
 
   snapshotEvents() {
     return [...this.events];
   }
 
-  append(type: string, data: AnyObj, opts?: AnyObj) {
+  append(inputs: readonly (readonly [type: string, data: AnyObj, opts?: AnyObj])[]): readonly AnyObj[];
+  append(type: string, data: AnyObj, opts?: AnyObj): AnyObj;
+  append(type: string | readonly (readonly [string, AnyObj, AnyObj?])[], data?: AnyObj, opts?: AnyObj) {
     if (this.publishing) throw new Error('Reentrant session.append() is prohibited during publication');
-    if (type === 'developer/message') {
-      throw new Error('SessionFormatError: developer/message does not match an open turn and step');
-    }
-    const seq = this.events.length;
-    const event: AnyObj = { seq, time: Date.now(), type, data, ...(opts ?? {}) };
-    if (opts?.surfaceOp === 'append') {
-      this.surfaceNodes.push(seq);
-    } else if (opts?.surfaceOp?.op === 'replace') {
-      const { startSeq, endSeq } = opts.surfaceOp;
-      const sIdx = this.surfaceNodes.indexOf(startSeq);
-      const eIdx = this.surfaceNodes.indexOf(endSeq);
-      if (sIdx < 0 || eIdx < 0 || eIdx < sIdx) {
-        throw new Error(`Invalid surfaceOp replace [${startSeq}..${endSeq}]`);
+    const single = typeof type === 'string';
+    const inputs = typeof type === 'string' ? [[type, data!, opts] as const] : type;
+    const order = [...this.surfaceNodes];
+    const events = inputs.map(([type, data, opts], offset): AnyObj => {
+      if (type === 'developer/message') {
+        throw new Error('SessionFormatError: developer/message does not match an open turn and step');
       }
-      const shadowed = this.surfaceNodes.slice(sIdx, eIdx + 1);
-      const sources: number[] = opts.sourceEventSeqs ?? [];
-      for (const s of shadowed) {
-        if (!sources.includes(s)) throw new Error(`sourceEventSeqs missing shadowed seq ${s}`);
+      const seq = this.events.length + offset;
+      if (opts?.surfaceOp === 'append') {
+        order.push(seq);
+      } else if (opts?.surfaceOp?.op === 'replace') {
+        const { startSeq, endSeq } = opts.surfaceOp;
+        const sIdx = order.indexOf(startSeq);
+        const eIdx = order.indexOf(endSeq);
+        if (sIdx < 0 || eIdx < 0 || eIdx < sIdx) {
+          throw new Error(`Invalid surfaceOp replace [${startSeq}..${endSeq}]`);
+        }
+        const shadowed = order.slice(sIdx, eIdx + 1);
+        const sources: number[] = opts.sourceEventSeqs ?? [];
+        for (const s of shadowed) {
+          if (!sources.includes(s)) throw new Error(`sourceEventSeqs missing shadowed seq ${s}`);
+        }
+        order.splice(sIdx, shadowed.length, seq);
       }
-      this.surfaceNodes.splice(sIdx, shadowed.length, seq);
-    }
-    this.events.push(event);
+      return { seq, time: Date.now(), type, data, ...(opts ?? {}) };
+    });
+    this.events.push(...events);
+    this.surfaceNodes = order;
+    if (!single) this.batchAppends++;
     this.publishing = true;
     try {
-      this.onAppend(this, event);
+      for (const event of events) this.onAppend(this, event);
     } finally {
       this.publishing = false;
     }
-    return event;
+    return single ? events[0] : events;
   }
 
   deriveMessages(): AnyObj[] {
@@ -114,6 +137,41 @@ function createFakeCordis() {
   const commands = new Map<string, AnyObj>();
   const routes = new Map<string, AnyObj>();
   const disposers: Array<() => void> = [];
+  const live = new Map<string, FakeDshSession>();
+  const stored = new Map<string, { header: FakeDshSession['header']; events: AnyObj[] }>();
+  const steps = new WeakMap<AnyObj, { turn: number; step: number; signal: AbortSignal; toolStep: object }>();
+
+  function persist(session: FakeDshSession) {
+    stored.set(session.id, structuredClone({ header: session.header, events: session.snapshotEvents() }));
+  }
+
+  function attach(session: FakeDshSession) {
+    live.set(session.id, session);
+    persist(session);
+    return session;
+  }
+
+  function createSession(id: string, cwd: string, contextWindow = 128000, inheritedEventCount = 0) {
+    return attach(new FakeDshSession(id, cwd, (s, ev) => emitSync('session/event', s, ev), contextWindow, inheritedEventCount));
+  }
+
+  const backend = {
+    async stat(id: string) {
+      const saved = stored.get(id);
+      if (saved) return { header: { ...saved.header, delegationDepth: 0 }, eventCount: saved.events.length };
+    },
+    async open(id: string, mode: string) {
+      assert.equal(mode, 'read');
+      const saved = stored.get(id);
+      assert.ok(saved);
+      return {
+        async read(offset: number, length: number) {
+          return { events: structuredClone(saved.events.slice(offset, offset + length)) };
+        },
+        async close() {},
+      };
+    },
+  };
 
   const ctx: AnyObj = {
     on(event: string, fn: (...args: any[]) => any) {
@@ -137,6 +195,15 @@ function createFakeCordis() {
     disposeAll() {
       while (disposers.length) disposers.pop()!();
     },
+    sessions: {
+      get(id: string) { return live.get(id); },
+      async flush(session: FakeDshSession) {
+        if (live.get(session.id) !== session) return false;
+        persist(session);
+        return true;
+      },
+    },
+    get(name: string) { return name === 'sessionPersistence' ? backend : undefined; },
     systemPrompt: {
       section(def: AnyObj) {
         sections.push(def);
@@ -174,39 +241,50 @@ function createFakeCordis() {
     for (const fn of listeners.get(event) ?? []) fn(...args);
   }
 
-  async function runPreStep(agent: AnyObj, messages: AnyObj[], turn = 1, step = 1) {
-    const list = listeners.get('agent/pre-step') ?? [];
+  function waterfall(event: string, args: unknown[], terminal: AnyObj) {
+    const list = listeners.get(event) ?? [];
     let idx = 0;
-    const next = async (): Promise<AnyObj> => {
-      if (idx < list.length) {
-        const fn = list[idx++];
-        return fn({ agent, messages, turn, step, modelSelection: { provider: 'mock', model: 'gpt-6-astra' } }, next);
-      }
-      return { kind: 'enter', messages };
-    };
-    const decision = await next();
+    const next = async (): Promise<AnyObj> => idx < list.length ? list[idx++](...args, next) : terminal;
+    return next();
+  }
+
+  async function runPreStep(agent: AnyObj, messages: AnyObj[], turn = 1, step = 1) {
+    const session = agent.session as FakeDshSession;
+    const previous = steps.get(agent);
+    if (previous) {
+      session.append('step/end', { turn: previous.turn, step: previous.step });
+      steps.delete(agent);
+    }
+    if (previous?.turn !== turn) {
+      if (previous) session.append('turn/end', { turn: previous.turn, reason: { kind: 'completed' } });
+      session.append('turn/start', { turn });
+    }
+    const signal = previous?.turn === turn ? previous.signal : new AbortController().signal;
+    const payload = { agent, turn, step, signal };
+    const modelSelection = { provider: 'mock', model: 'gpt-6-astra' };
+    const decision = await waterfall('agent/pre-step', [{ ...payload, messages, modelSelection }], { kind: 'enter', messages });
     if (decision.kind === 'enter') {
-      for (const msg of decision.messages) {
-        agent.session.append('user/message', msg, { surfaceOp: 'append' });
-      }
+      steps.set(agent, { turn, step, signal, toolStep: { agent } });
+      session.append('step/start', { turn, step });
+      await waterfall('agent/request', [payload], modelSelection);
+      for (const msg of decision.messages) session.append('user/message', msg, { surfaceOp: 'append' });
     }
     return decision;
   }
 
-  async function runPostExecute(exec: AnyObj, result: AnyObj) {
-    const list = listeners.get('tools/post-execute') ?? [];
-    let idx = 0;
-    const next = async (): Promise<AnyObj> => {
-      if (idx < list.length) {
-        const fn = list[idx++];
-        return fn(exec, result, next);
-      }
-      return { kind: 'accept' };
-    };
-    return next();
+  function execution(agent: AnyObj, call: AnyObj) {
+    const phase = steps.get(agent);
+    const { callId, name, arguments: args, turn, step } = call.data;
+    assert.ok(phase && phase.turn === turn && phase.step === step);
+    return { agent, name, callId, rootCallId: callId, arguments: JSON.parse(args),
+      signal: phase.signal, toolStep: phase.toolStep, definition: tools.get(name) ?? { name, host: 'independent' } };
   }
 
-  return { ctx, sections, tools, commands, routes, emit, emitSync, runPreStep, runPostExecute };
+  function runPostExecute(agent: AnyObj, call: AnyObj, result: AnyObj) {
+    return waterfall('tools/post-execute', [execution(agent, call), result], { kind: 'accept' });
+  }
+
+  return { ctx, sections, tools, commands, routes, emit, attach, createSession, runPreStep, execution, runPostExecute };
 }
 
 function userMsg(text: string): AnyObj {
@@ -215,6 +293,36 @@ function userMsg(text: string): AnyObj {
 
 function assistantMsg(content: AnyObj[]): AnyObj {
   return { id: randomUUID(), role: 'assistant', content, source: { kind: 'model', provider: 'mock', model: 'gpt-6-astra' } };
+}
+
+function recordToolCall(session: FakeDshSession, turn: number, step: number, callId: string, name: string, args: AnyObj) {
+  return session.append('tool/call', { turn, step, callId, name, arguments: JSON.stringify(args) });
+}
+
+function startTool(session: FakeDshSession, turn: number, step: number, callId: string, name: string, args: AnyObj) {
+  const message = assistantMsg([{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }]);
+  session.append('assistant/message', { turn, step, message }, { surfaceOp: 'append' });
+  return recordToolCall(session, turn, step, callId, name, args);
+}
+
+function finishTool(session: FakeDshSession, call: AnyObj, output: string | AnyObj[], isError = false) {
+  const { turn, step, callId } = call.data;
+  const message = toolResultMsg(callId, typeof output === 'string' ? output : '', isError);
+  if (typeof output !== 'string') message.content = output;
+  return session.append('tool/result', { turn, step, message }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] });
+}
+
+function compactCheckpoint(session: FakeDshSession, compactionId: string, startSeq: number, endSeq: number, text: string) {
+  const order = session.surface.nodes;
+  const shadowedSeqs = order.slice(order.indexOf(startSeq), order.indexOf(endSeq) + 1);
+  const content = [{ type: 'text', text }];
+  return session.append([
+    ['compaction/start', { compactionId, turn: null }],
+    ['compaction/summary', { compactionId, summary: content, shadowedRange: { start: startSeq, end: endSeq }, shadowedSeqs, retainedSeqs: [] }],
+    ['user/message', { id: randomUUID(), role: 'user', content, source: { kind: 'compact-checkpoint', compactionId } }, {
+      surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [session.seq, session.seq + 1, ...shadowedSeqs],
+    }],
+  ])[2];
 }
 
 function toolResultMsg(toolCallId: string, text: string, isError = false): AnyObj {
@@ -230,7 +338,7 @@ function toolResultMsg(toolCallId: string, text: string, isError = false): AnyOb
 
 test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and uninstall survival', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, sections, tools, emit, emitSync, runPreStep } = createFakeCordis();
+  const { ctx, sections, tools, emit, createSession, execution, runPreStep } = createFakeCordis();
   let capturedCore: PenroLoop | undefined;
   const plugin = createDshPlugin({
     dshHome: directory,
@@ -240,7 +348,7 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
   });
   plugin.apply(ctx);
 
-  const session = new FakeDshSession('dsh-sess-1', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const session = createSession('dsh-sess-1', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await emit('agent/created', { agent, source: 'startup' });
   assert.ok(capturedCore, 'core should be created on agent/created');
@@ -266,11 +374,8 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
   assert.equal(capturedCore!.status().input, 10500);
   assert.equal(capturedCore!.status().lastCached, 9000);
 
-  session.append(
-    'tool/result',
-    { turn: 1, step: 1, message: toolResultMsg('c1', 'Parser fails on empty CSV row 42.') },
-    { surfaceOp: 'append' },
-  );
+  finishTool(session, recordToolCall(session, 1, 1, 'c1', 'bash', { command: 'cat log.txt' }), 'Parser fails on empty CSV row 42.');
+  await runPreStep(agent, [], 1, 2);
   session.append(
     'assistant/message',
     { turn: 1, step: 2, message: assistantMsg([{ type: 'text', text: 'Found root cause on row 42.' }]) },
@@ -287,20 +392,13 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
   const penroTool = tools.get('penro_context')!;
   assert.ok(penroTool);
   assert.equal(penroTool.isConcurrencySafe(), false);
-  const findCallId = 'pc_find';
-  session.append(
-    'assistant/message',
-    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: findCallId, name: 'penro_context', arguments: '{"action":"find","queries":["row 42"]}' }]) },
-    { surfaceOp: 'append' },
-  );
-  const findOut = await penroTool.execute({ action: 'find', queries: ['row 42'] }, { callId: findCallId, agent });
+  const findArgs = { action: 'find', queries: ['row 42'] };
+  const findCall = startTool(session, 2, 1, 'pc_find', 'penro_context', findArgs);
+  const findOut = await penroTool.execute(findArgs, execution(agent, findCall));
   assert.equal(findOut.status, 'context_lookup');
   assert.match(findOut.text, /r00000/);
-  session.append(
-    'tool/result',
-    { turn: 2, step: 1, message: toolResultMsg(findCallId, findOut.text) },
-    { surfaceOp: 'append' },
-  );
+  finishTool(session, findCall, findOut.text);
+  await runPreStep(agent, [], 2, 2);
 
   // Model calls penro_context replace (folding Turn 1 and deleting the completed find call; self-call is auto-consumed into the receipt)
   // Also place a stale Penro compaction notice right before the replace call to verify it gets absorbed!
@@ -323,48 +421,24 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
     { start_id: firstId, end_id: secondId, text: 'Root cause identified: parser fails on empty CSV row 42.' },
     { start_id: findGroupId, text: null },
   ];
-  session.append(
-    'assistant/message',
-    {
-      turn: 2,
-      step: 2,
-      message: assistantMsg([
-        {
-          type: 'tool-call',
-          id: replaceCallId,
-          name: 'penro_context',
-          arguments: JSON.stringify({
-            action: 'replace',
-            changes: replaceChanges,
-          }),
-        },
-      ]),
-    },
-    { surfaceOp: 'append' },
-  );
-  const replaceOut = await penroTool.execute(
-    {
-      action: 'replace',
-      changes: replaceChanges,
-    },
-    { callId: replaceCallId, agent },
-  );
-  assert.equal(replaceOut.status, 'replaced');
-  // DSH logs tool/result after execute returns
-  session.append(
-    'tool/result',
-    { turn: 2, step: 2, message: toolResultMsg(replaceCallId, replaceOut.text) },
-    { surfaceOp: 'append' },
-  );
+  const replaceArgs = { action: 'replace', changes: replaceChanges };
+  const replaceCall = startTool(session, 2, 2, replaceCallId, 'penro_context', replaceArgs);
+  const replaceOut = await penroTool.execute(replaceArgs, execution(agent, replaceCall));
+  assert.equal(replaceOut.status, 'prepared');
+  assert.equal(capturedCore!.status().local_compaction_count, 0);
+  const result = finishTool(session, replaceCall, replaceOut.text);
+  assert.equal(session.batchAppends, 0);
 
-  // Next step triggers agent/pre-step which commits surfaceOp replacements cleanly
   await runPreStep(agent, [], 2, 3);
+  assert.equal(session.batchAppends, 1);
+  assert.equal(capturedCore!.status().local_compaction_count, 1);
+  assert.equal(session.snapshotEvents()[result.seq], result);
   const derived = session.deriveMessages();
 
   // System prompt preserved at index 0, summary replaced [firstId..secondId], deletion replaced with compact tombstone, receipt replaced self-call at tail
   assert.equal(derived[0].role, 'system');
   assert.ok(derived.some((m) => m.role === 'user' && /<penro_summary/.test(m.content[0]?.text ?? '')));
-  assert.ok(derived.some((m) => m.role === 'user' && /<penro_receipt>/.test(m.content[0]?.text ?? '')));
+  assert.equal(derived.filter((m) => m.role === 'user' && /<penro_receipt>/.test(m.content[0]?.text ?? '')).length, 1);
   // Self-consumed penro_context call, tool/result, and preceding stale notice must be shadowed off the live surface
   assert.ok(!derived.some((m) => m.role === 'tool' && m.toolCallId === replaceCallId));
   assert.ok(!derived.some((m) => m.role === 'assistant' && m.content.some((b: AnyObj) => b.id === replaceCallId)));
@@ -386,11 +460,12 @@ test('DSH lifecycle: surfaceOp replacement, deletion, usage accounting, and unin
 
 test('DSH /penro freeze keeps existing summaries, suppresses notices/offloads/replaces, and persists across reload', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, sections, tools, commands, emit, emitSync, runPreStep, runPostExecute } = createFakeCordis();
-  const plugin = createDshPlugin({ dshHome: directory, usableWindow: 4000 });
+  const { ctx, sections, tools, commands, emit, createSession, execution, runPreStep, runPostExecute } = createFakeCordis();
+  let capturedCore: PenroLoop | undefined;
+  const plugin = createDshPlugin({ dshHome: directory, usableWindow: 4000, onCore: (core) => { capturedCore = core; } });
   plugin.apply(ctx);
 
-  const session = new FakeDshSession('dsh-freeze-1', workspace, (s, ev) => emitSync('session/event', s, ev), 8000);
+  const session = createSession('dsh-freeze-1', workspace, 8000);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await emit('agent/created', { agent, source: 'startup' });
 
@@ -427,45 +502,48 @@ test('DSH /penro freeze keeps existing summaries, suppresses notices/offloads/re
 
   // Tool post-execute skips offloading while frozen
   const hugeOut = 'line\n'.repeat(4000);
-  const postFrozen = await runPostExecute(
-    { name: 'bash', arguments: { command: 'cat big.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeOut }] },
-  );
+  const bashArgs = { command: 'cat big.log' };
+  const frozenCall = startTool(session, 2, 1, 'bash-frozen', 'bash', bashArgs);
+  const postFrozen = await runPostExecute(agent, frozenCall, { isError: false, content: [{ type: 'text', text: hugeOut }] });
   assert.equal(postFrozen.content, undefined);
+  finishTool(session, frozenCall, hugeOut);
 
-  // penro_context replace rejects while frozen
+  await runPreStep(agent, [], 2, 2);
   const penroTool = tools.get('penro_context')!;
-  await assert.rejects(
-    () => penroTool.execute({ action: 'replace', changes: [{ start_id: 'r000001', end_id: '@end', text: 'x' }] }, { callId: 'c2', agent }),
-    /frozen/i,
-  );
+  const frozenArgs = { action: 'replace', changes: [{ start_id: 'r000001', end_id: '@end', text: 'x' }] };
+  const replaceFrozen = startTool(session, 2, 2, 'c2', 'penro_context', frozenArgs);
+  await assert.rejects(() => penroTool.execute(frozenArgs, execution(agent, replaceFrozen)), /frozen/i);
+  finishTool(session, replaceFrozen, 'Penro Loop is frozen', true);
 
   // Unfreeze and verify post-execute skips already-spilled DSH output but offloads raw huge bash output
   const unfreezeRes = await penroCmd.handler({ agent, rawInput: 'unfreeze' });
   assert.equal(unfreezeRes.kind, 'success');
-  const skippedSpill = await runPostExecute(
-    { name: 'bash', arguments: { command: 'cat big.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeOut + '\nFull output saved to: /tmp/spill.txt' }] },
-  );
+  await runPreStep(agent, [], 2, 3);
+  const spilled = startTool(session, 2, 3, 'bash-spilled', 'bash', bashArgs);
+  const hostSpill = hugeOut + '\nFull output saved to: /tmp/spill.txt';
+  const skippedSpill = await runPostExecute(agent, spilled, { isError: false, content: [{ type: 'text', text: hostSpill }] });
   assert.equal(skippedSpill.content, undefined);
+  finishTool(session, spilled, hostSpill);
 
-  const offloaded = await runPostExecute(
-    { name: 'bash', arguments: { command: 'cat big.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeOut }] },
-  );
+  await runPreStep(agent, [], 2, 4);
+  const offloadCall = startTool(session, 2, 4, 'bash-offload', 'bash', bashArgs);
+  const image = { type: 'image', data: 'eA==', mimeType: 'image/png' };
+  const offloaded = await runPostExecute(agent, offloadCall, { isError: false, content: [{ type: 'text', text: hugeOut }, image] });
   assert.ok(offloaded.content?.[0]?.text, 'large bash output should be offloaded once unfrozen');
   assert.ok(offloaded.content[0].text.length < hugeOut.length);
+  assert.deepEqual(offloaded.content.slice(1), [image]);
+  assert.equal(capturedCore!.status().bash_ingress_offload_count, 0);
+  finishTool(session, offloadCall, offloaded.content);
+  assert.equal(capturedCore!.status().bash_ingress_offload_count, 1);
 });
 
 test('DSH native compaction checkpoint and publicMessage translation', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, emit, emitSync } = createFakeCordis();
-  let capturedCore: PenroLoop | undefined;
-  createDshPlugin({ dshHome: directory, onCore: (c) => { capturedCore = c; } }).apply(ctx);
-
-  const session = new FakeDshSession('dsh-native-1', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const { ctx, emit, createSession, runPreStep, routes } = createFakeCordis();
+  const session = createSession('dsh-native-1', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
-  await emit('agent/created', { agent, source: 'startup' });
+  const legacyDir = sessionDirectory(directory, session.id);
+  const legacy = new PenroLoop({ workspace, directory: legacyDir, session: session.id });
 
   const u1 = session.append('user/message', userMsg('Early prompt'), { surfaceOp: 'append' });
   const a1 = session.append(
@@ -473,25 +551,35 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
     { turn: 1, step: 1, message: assistantMsg([{ type: 'reasoning', text: 'hmm' }, { type: 'text', text: 'Early answer' }]) },
     { surfaceOp: 'append' },
   );
-  const translated = publicMessage(a1.data.message, capturedCore!);
+  const translated = publicMessage(a1.data.message, legacy);
   assert.ok(Array.isArray(translated.content));
   assert.equal((translated.content as AnyObj[])[0].type, 'thinking');
 
-  // Native dsh-compaction-basic commits a surfaceOp replacement checkpoint (DSH 0.3.0-rc.4 compact-checkpoint)
-  session.append(
-    'user/message',
-    {
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text: 'Native compaction summary' }],
-      source: { kind: 'compact-checkpoint', compactionId: 'cmp_1' },
-    },
-    {
-      surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: a1.seq },
-      sourceEventSeqs: [u1.seq, a1.seq],
-    },
-  );
+  const summary = 'Native compaction summary';
+  const compactionId = 'cmp_legacy';
+  legacy.sync(session.deriveMessages().map((m) => publicMessage(m, legacy)));
+  legacy.nativeCompacted({ key: compactionId, summary, prefixIds: [u1.data.id, a1.data.message.id] });
+  const legacyReplacement = legacy.replacementFor(compactionId);
+  assert.ok(legacyReplacement);
+  writeFileSync(join(legacyDir, 'dsh-state.json'), JSON.stringify({ frozen: false, telemetry: { nativeCompactions: 1 } }));
+  const checkpoint = compactCheckpoint(session, compactionId, u1.seq, a1.seq, summary);
+  await ctx.sessions.flush(session);
+
+  let capturedCore: PenroLoop | undefined;
+  createDshPlugin({ dshHome: directory, onCore: (c) => { capturedCore = c; } }).apply(ctx);
+  await emit('agent/created', { agent, source: 'resume' });
+  const route = routes.get('/api/penro-loop/status')!;
+  const url = '/api/penro-loop/status?sessionId=' + session.id;
+  assert.ok(capturedCore!.view().some((node) => node.id === legacyReplacement));
+  assert.equal(capturedCore!.status().native_compaction_count, 0);
+  assert.equal((await callRoute(route, 'GET', url)).json.status.native_compaction_count, 1);
+
+  compactCheckpoint(session, 'cmp_new', checkpoint.seq, checkpoint.seq, summary);
+  await runPreStep(agent, [userMsg('Post-compaction prompt')], 2, 1);
   assert.equal(capturedCore!.status().native_compaction_count, 1);
+  assert.equal((await callRoute(route, 'GET', url)).json.status.native_compaction_count, 2);
+  await runPreStep(agent, [], 2, 2);
+  assert.equal((await callRoute(route, 'GET', url)).json.status.native_compaction_count, 2);
 
   // observeUsage ignores malformed/negative payloads safely and normalizes missing cacheReadTokens to 0
   assert.equal(observeUsage(capturedCore!, undefined), false);
@@ -503,11 +591,11 @@ test('DSH native compaction checkpoint and publicMessage translation', async (t)
 
 test('DSH protected host bootstrap anchors stay untouched on surface replacement and skip host-truncated reads', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, tools, emit, emitSync, runPreStep, runPostExecute } = createFakeCordis();
+  const { ctx, tools, emit, createSession, execution, runPreStep, runPostExecute } = createFakeCordis();
   let capturedCore: PenroLoop | undefined;
   createDshPlugin({ dshHome: directory, onCore: (c) => { capturedCore = c; } }).apply(ctx);
 
-  const session = new FakeDshSession('dsh-anchors-1', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const session = createSession('dsh-anchors-1', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await emit('agent/created', { agent, source: 'startup' });
 
@@ -538,11 +626,7 @@ test('DSH protected host bootstrap anchors stay untouched on surface replacement
     { turn: 1, step: 1, message: assistantMsg([{ type: 'tool-call', id: 'b1', name: 'bash', arguments: '{"command":"cat service.log"}' }]) },
     { surfaceOp: 'append' },
   );
-  session.append(
-    'tool/result',
-    { turn: 1, step: 1, message: toolResultMsg('b1', 'ERROR SKU-7741') },
-    { surfaceOp: 'append' },
-  );
+  finishTool(session, recordToolCall(session, 1, 1, 'b1', 'bash', { command: 'cat service.log' }), 'ERROR SKU-7741');
   session.append(
     'assistant/message',
     { turn: 1, step: 2, message: assistantMsg([{ type: 'text', text: 'Found SKU-7741.' }]) },
@@ -558,25 +642,26 @@ test('DSH protected host bootstrap anchors stay untouched on surface replacement
 
   const callId = 'pc_rep_anchor';
   const replaceChanges = [{ start_id: before[0].id, end_id: before[2].id, text: 'Turn 1: found SKU-7741.' }];
-  session.append(
-    'assistant/message',
-    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: callId, name: 'penro_context', arguments: JSON.stringify({ action: 'replace', changes: replaceChanges }) }]) },
-    { surfaceOp: 'append' },
-  );
-  const res = await penroTool.execute({ action: 'replace', changes: replaceChanges }, { callId, agent });
-  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(callId, res.text) }, { surfaceOp: 'append' });
+  const args = { action: 'replace', changes: replaceChanges };
+  const call = startTool(session, 2, 1, callId, 'penro_context', args);
+  const res = await penroTool.execute(args, execution(agent, call));
+  finishTool(session, call, res.text);
 
+  const observed: number[][] = [];
+  ctx.on('session/event', (s: FakeDshSession, ev: AnyObj) => {
+    if (s === session && ev.data?.source?.kind === 'penro-loop' && ev.surfaceOp?.op === 'replace') observed.push(s.surface.nodes);
+  });
   await runPreStep(agent, [], 2, 2);
+  assert.equal(session.batchAppends, 1);
 
-  // All 3 DSH bootstrap anchors AND tiny u1 ahead of them stay untouched on the surface
   const surface = session.surface.nodes;
-  assert.ok(surface.includes(u1.seq));
-  assert.ok(surface.includes(aInst.seq));
-  assert.ok(surface.includes(rCtx.seq));
-  assert.ok(surface.includes(sCat.seq));
+  const anchors = [aInst.seq, rCtx.seq, sCat.seq];
+  assert.deepEqual(surface.filter((seq) => anchors.includes(seq)), anchors);
+  assert.ok(!surface.includes(u1.seq));
+  assert.ok(observed.length >= 3, 'replacement spans must not cross the bootstrap anchors');
+  for (const order of observed) assert.deepEqual(order, surface);
   assert.ok(session.deriveMessages().some((m) => /<penro_summary/.test(m.content[0]?.text ?? '')));
 
-  // Next sync must NOT resurrect u1 as a duplicate unreplaced group (covered by summary!)
   await runPreStep(agent, [userMsg('Follow up')], 3, 1);
   const after = capturedCore!.view();
   assert.ok(!after.some((n) => n.id === before[0].id));
@@ -584,11 +669,10 @@ test('DSH protected host bootstrap anchors stay untouched on surface replacement
 
   // Host-truncated read/bash outputs with <path> or omitted-lines hints are skipped by Penro offload
   const hugeHostTruncated = '<path>/tmp/service.log</path>\n' + 'x'.repeat(25000) + '\n[read this file directly for omitted lines.]';
-  const post = await runPostExecute(
-    { name: 'read', arguments: { file_path: 'service.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeHostTruncated }] },
-  );
+  const readCall = startTool(session, 3, 1, 'host-truncated', 'read', { file_path: 'service.log' });
+  const post = await runPostExecute(agent, readCall, { isError: false, content: [{ type: 'text', text: hugeHostTruncated }] });
   assert.equal(post.content, undefined);
+  finishTool(session, readCall, hugeHostTruncated);
 });
 
 async function callRoute(route: AnyObj, method: string, url: string, body?: unknown, peer?: AnyObj) {
@@ -623,7 +707,7 @@ async function callRoute(route: AnyObj, method: string, url: string, body?: unkn
 
 test('DSH Web UI routes serve status snapshots, hydrate historical usage, handle freeze/preset actions, and client bundle registers composer.dock pill', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, routes, emit, emitSync } = createFakeCordis();
+  const { ctx, routes, emit, createSession } = createFakeCordis();
   createDshPlugin({ dshHome: directory, usableWindow: 4000 }).apply(ctx);
 
   const statusRoute = routes.get('/api/penro-loop/status');
@@ -643,7 +727,7 @@ test('DSH Web UI routes serve status snapshots, hydrate historical usage, handle
   assert.equal(ready.json.frozen, false);
 
   // Active session with usage updates live snapshot
-  const session = new FakeDshSession('dsh-web-1', workspace, (s, ev) => emitSync('session/event', s, ev), 128000);
+  const session = createSession('dsh-web-1', workspace, 128000);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await emit('agent/created', { agent, source: 'startup' });
   session.append(
@@ -743,7 +827,7 @@ test('DSH Web UI routes serve status snapshots, hydrate historical usage, handle
 
   // Re-attaching a fresh plugin instance to an existing persisted session hydrates historical usage and persisted preset
   const fresh = createFakeCordis();
-  fresh.ctx.sessions = new Map([[session.id, session]]);
+  fresh.attach(session);
   createDshPlugin({ dshHome: directory, usableWindow: 4000 }).apply(fresh.ctx);
   const rehydrated = await callRoute(fresh.routes.get('/api/penro-loop/status')!, 'GET', '/api/penro-loop/status?sessionId=dsh-web-1');
   assert.equal(rehydrated.statusCode, 200);
@@ -754,11 +838,11 @@ test('DSH Web UI routes serve status snapshots, hydrate historical usage, handle
 
 test('DSH surface-order parallel tool pruning, host reminders, mid-surface system protection, and fork resilience', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, tools, emit, emitSync, runPreStep, runPostExecute } = createFakeCordis();
+  const { ctx, tools, emit, createSession, execution, runPreStep, runPostExecute } = createFakeCordis();
   let capturedCore: PenroLoop | undefined;
   createDshPlugin({ dshHome: directory, onCore: (c) => { capturedCore = c; } }).apply(ctx);
 
-  const session = new FakeDshSession('dsh-integrity-1', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const session = createSession('dsh-integrity-1', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await emit('agent/created', { agent, source: 'startup' });
 
@@ -776,16 +860,10 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
     },
     { surfaceOp: 'append' },
   );
-  const resA = session.append(
-    'tool/result',
-    { turn: 1, step: 1, message: toolResultMsg('call_a', 'raw A output') },
-    { surfaceOp: 'append' },
-  );
-  session.append(
-    'tool/result',
-    { turn: 1, step: 1, message: toolResultMsg('call_b', 'raw B output') },
-    { surfaceOp: 'append' },
-  );
+  const callA = recordToolCall(session, 1, 1, 'call_a', 'bash', { command: 'cat a.txt' });
+  const callB = recordToolCall(session, 1, 1, 'call_b', 'bash', { command: 'cat b.txt' });
+  const resA = finishTool(session, callA, 'raw A output');
+  finishTool(session, callB, 'raw B output');
   // Native tool-result pruner replaces resA in-place with a newer seq > resB.seq
   session.append(
     'tool/result',
@@ -798,7 +876,7 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
     { turn: 2, step: 0, message: { id: randomUUID(), role: 'system', content: [{ type: 'text', text: 'Updated host system rule' }], source: { kind: 'system-prompt' } } },
     { surfaceOp: 'append' },
   );
-  session.append('user/message', userMsg('Keep this latest human instruction!'), { surfaceOp: 'append' });
+  await runPreStep(agent, [userMsg('Keep this latest human instruction!')], 2, 1);
   session.append(
     'user/message',
     {
@@ -809,44 +887,33 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
     },
     { surfaceOp: 'append' },
   );
-  await runPreStep(agent, [], 2, 1);
-
   const penroTool = tools.get('penro_context')!;
+  const lookup = { action: 'find', queries: ['latest human instruction'] };
+  const lookupCall = startTool(session, 2, 1, 'pc_find_human', 'penro_context', lookup);
+  const lookupResult = await penroTool.execute(lookup, execution(agent, lookupCall));
+  finishTool(session, lookupCall, lookupResult.text);
   const before = capturedCore!.view();
+  await runPreStep(agent, [], 2, 2);
   // Mid-conversation system message must NOT appear as a selectable Penro node
   assert.ok(!before.some((n) => JSON.stringify(n.messages ?? '').includes('Updated host system rule')));
 
   // Attempting to delete the latest human instruction MUST fail even though repeat-tool-reminder sits after it
   const humanNode = before.find((n) => JSON.stringify(n.messages ?? '').includes('Keep this latest human instruction!'))!;
   assert.ok(humanNode);
-  const badDelCallId = 'pc_del_human';
-  session.append(
-    'assistant/message',
-    { turn: 2, step: 1, message: assistantMsg([{ type: 'tool-call', id: badDelCallId, name: 'penro_context', arguments: '{}' }]) },
-    { surfaceOp: 'append' },
-  );
-  await assert.rejects(
-    () => penroTool.execute({ action: 'replace', changes: [{ start_id: humanNode.id, text: null }] }, { callId: badDelCallId, agent }),
-    /Latest user request is protected/,
-  );
-  session.append('tool/result', { turn: 2, step: 1, message: toolResultMsg(badDelCallId, 'error', true) }, { surfaceOp: 'append' });
+  const badArgs = { action: 'replace', changes: [{ start_id: humanNode.id, text: null }] };
+  const badCall = startTool(session, 2, 2, 'pc_del_human', 'penro_context', badArgs);
+  await assert.rejects(() => penroTool.execute(badArgs, execution(agent, badCall)), /Latest user request is protected/);
+  finishTool(session, badCall, 'Latest user request is protected', true);
+  await runPreStep(agent, [], 2, 3);
 
   // Compressing the parallel tool group must replace BOTH pruned result A AND result B (no orphaned tool result!)
   const parallelGroup = before.find((n) => JSON.stringify(n.messages ?? '').includes('cat a.txt'))!;
-  const okCallId = 'pc_fold_parallel';
-  const okChanges = [{ start_id: parallelGroup.id, text: 'Checked a.txt and b.txt.' }];
-  session.append(
-    'assistant/message',
-    { turn: 2, step: 2, message: assistantMsg([{ type: 'tool-call', id: okCallId, name: 'penro_context', arguments: '{}' }]) },
-    { surfaceOp: 'append' },
-  );
-  const out = await penroTool.execute({ action: 'replace', changes: okChanges }, { callId: okCallId, agent });
-  session.append('tool/result', { turn: 2, step: 2, message: toolResultMsg(okCallId, out.text) }, { surfaceOp: 'append' });
+  const okArgs = { action: 'replace', changes: [{ start_id: parallelGroup.id, text: 'Checked a.txt and b.txt.' }] };
+  const okCall = startTool(session, 2, 3, 'pc_fold_parallel', 'penro_context', okArgs);
+  const out = await penroTool.execute(okArgs, execution(agent, okCall));
+  finishTool(session, okCall, out.text);
 
-  // Simulate process restart BEFORE next agent/pre-step flushes pendingCommit: persisted pendingCommit must recover & flush cleanly!
-  const restarted = createFakeCordis();
-  createDshPlugin({ dshHome: directory }).apply(restarted.ctx);
-  await restarted.runPreStep({ session, options: { provider: 'mock', model: 'gpt-6-astra' } }, [], 2, 3);
+  await runPreStep(agent, [], 2, 4);
   const derived = session.deriveMessages();
   assert.ok(!derived.some((m) => m.role === 'tool' && (m.toolCallId === 'call_a' || m.toolCallId === 'call_b')), 'neither parallel result may be orphaned');
   assert.ok(session.surface.nodes.includes(midSys.seq), 'mid-conversation system message stays intact');
@@ -854,22 +921,21 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
 
   // Real DSH 0.3.0-rc.4 spill footers are skipped without double-offloading
   const hugeSpill = 'x'.repeat(25000) + '\n\n(25000 bytes omitted. Full formatted result stored at: /tmp/spill.txt. Use read.)';
-  const postSpill = await runPostExecute(
-    { name: 'bash', arguments: { command: 'cat big.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeSpill }] },
-  );
+  const spillCall = startTool(session, 2, 4, 'spill', 'bash', { command: 'cat big.log' });
+  const postSpill = await runPostExecute(agent, spillCall, { isError: false, content: [{ type: 'text', text: hugeSpill }] });
   assert.equal(postSpill.content, undefined);
+  finishTool(session, spillCall, hugeSpill);
 
   const hugeBashTrunc = 'x'.repeat(25000) + '\n[output truncated; full output: /tmp/bash.log]';
-  const postBashTrunc = await runPostExecute(
-    { name: 'bash', arguments: { command: 'cat big.log' }, agent },
-    { isError: false, content: [{ type: 'text', text: hugeBashTrunc }] },
-  );
+  await runPreStep(agent, [], 2, 5);
+  const truncCall = startTool(session, 2, 5, 'trunc', 'bash', { command: 'cat big.log' });
+  const postBashTrunc = await runPostExecute(agent, truncCall, { isError: false, content: [{ type: 'text', text: hugeBashTrunc }] });
   assert.equal(postBashTrunc.content, undefined);
+  finishTool(session, truncCall, hugeBashTrunc);
 
   // Forked child session inheriting a parent's <penro_summary> (unknown replacementId) must NOT throw on sync
-  const forkSession = new FakeDshSession('dsh-fork-child', workspace, (s, ev) => emitSync('session/event', s, ev));
-  (forkSession as AnyObj).inheritedEventCount = 2;
+  const forkCordis = createFakeCordis();
+  const forkSession = forkCordis.createSession('dsh-fork-child', workspace, 128000, 2);
   forkSession.append(
     'user/message',
     {
@@ -886,7 +952,6 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
     { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'parent reply' }]), usage: { inputTokens: 50000, outputTokens: 100 } },
     { surfaceOp: 'append' },
   );
-  const forkCordis = createFakeCordis();
   let forkCore: PenroLoop | undefined;
   createDshPlugin({ dshHome: directory, onCore: (c) => { forkCore = c; } }).apply(forkCordis.ctx);
   await forkCordis.runPreStep({ session: forkSession, options: { provider: 'mock', model: 'gpt-6-astra' } }, [userMsg('Child prompt')], 2, 1);
@@ -895,7 +960,7 @@ test('DSH surface-order parallel tool pruning, host reminders, mid-surface syste
 
 test('DSH isolation, reload disposers, owner auth, watermarked hydration, and urgent/throttle notices', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, routes, emitSync, runPreStep } = createFakeCordis();
+  const { ctx, routes, createSession, runPreStep } = createFakeCordis();
   const plugin = createDshPlugin({ dshHome: directory, reserveTokens: 8000 });
   plugin.apply(ctx);
 
@@ -922,12 +987,8 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   assert.equal(missingSession.statusCode, 404);
 
   // Cross-session preset isolation: changing preset on session A never mutates session B
-  const sessA = new FakeDshSession('iso-a', workspace, (s, ev) => emitSync('session/event', s, ev), 8000);
-  const sessB = new FakeDshSession('iso-b', workspace, (s, ev) => emitSync('session/event', s, ev), 8000);
-  ctx.sessions = new Map([
-    [sessA.id, sessA],
-    [sessB.id, sessB],
-  ]);
+  createSession('iso-a', workspace, 8000);
+  createSession('iso-b', workspace, 8000);
   // Verify reserveTokens === rawWindow (8000 === 8000) does NOT fall back to 112000
   const actA = await callRoute(actionRoute, 'POST', '/api/penro-loop/action', {
     sessionId: 'iso-a',
@@ -940,8 +1001,7 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   assert.equal(snapB.json.preset, 'latest', 'session B must keep default preset');
 
   // First event initializing state via session/event must NOT double-count requests (watermark check)
-  const sessC = new FakeDshSession('iso-c', workspace, (s, ev) => emitSync('session/event', s, ev), 8000);
-  ctx.sessions.set(sessC.id, sessC);
+  const sessC = createSession('iso-c', workspace, 8000);
   sessC.append(
     'assistant/message',
     { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'first' }]), usage: { inputTokens: 7800, outputTokens: 100 } },
@@ -951,8 +1011,7 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   assert.equal(snapC.json.status.requests, 1, 'must count initial assistant event once, not twice');
 
   // Durable notices are throttled per turn and urgent ("Context space is low") is classified as urgent
-  const urgentSess = new FakeDshSession('iso-urgent', workspace, (s, ev) => emitSync('session/event', s, ev), 10000);
-  ctx.sessions.set(urgentSess.id, urgentSess);
+  const urgentSess = createSession('iso-urgent', workspace, 10000);
   const urgentAgent = { session: urgentSess, options: { provider: 'mock', model: 'gpt-6-astra' } };
   urgentSess.append('user/message', userMsg('Big obsolete turn ' + 'word '.repeat(2500)), { surfaceOp: 'append' });
   urgentSess.append(
@@ -984,10 +1043,10 @@ test('DSH client script resets busy and guards stale actions across session swit
 
 test('DSH penro_context reports actionable errors when queries and changes are mixed', async (t) => {
   const { workspace, directory } = tmpSession(t);
-  const { ctx, tools, emitSync } = createFakeCordis();
+  const { ctx, tools, createSession } = createFakeCordis();
   createDshPlugin({ dshHome: directory }).apply(ctx);
   const penroTool = tools.get('penro_context')!;
-  const session = new FakeDshSession('dsh-arg-check', workspace, (s, ev) => emitSync('session/event', s, ev));
+  const session = createSession('dsh-arg-check', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
   await assert.rejects(
     penroTool.execute({ action: 'replace', queries: ['old'], changes: [] }, { callId: 'c1', agent }),

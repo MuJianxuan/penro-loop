@@ -1,8 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { createPiExtension, deferStaleThreshold, phantomLengthThreshold, resolvePiReserveTokens } from '../integrations/pi.ts';
 import type { HostOptions, PenroLoop } from '../src/spi.ts';
 import { session } from './session.ts';
+
+function persistedPi(o: ReturnType<typeof session>, messages: any[], modern = true) {
+  const file = o.workspace + '/session.jsonl';
+  writeFileSync(file, '');
+  const source = (message: any, index: number) => ({ id: `entry${index}`, type: 'message', message });
+  const getBranch = () => messages.map(source);
+  return {
+    getSessionId: () => o.session,
+    getSessionFile: () => file,
+    getEntry: (id: string) => getBranch().find((e) => e.id === id),
+    getBranch,
+    ...(modern ? { buildSessionProjection: () => ({
+      messages, entries: getBranch().map((sourceEntry) => ({ sourceEntry, messages: [sourceEntry.message] })),
+    }) } : {}),
+  };
+}
+
+function boundary(messages: any[], assistant: number, results: number[] = []) {
+  return { message: messages[assistant], messageEntryId: `entry${assistant}`,
+    toolResultEntryIds: results.map((i) => `entry${i}`), outcome: 'completed' };
+}
 
 test('Pi footer settings apply immediately, survive reload and restore defaults', async t => {
   const o = session(t);
@@ -159,11 +181,7 @@ for (const modern of [true, false])
       hooks: Record<string, Function> = {},
       messages: any[] = [];
     let core!: PenroLoop, tool: any, command: any;
-    const sessionManager = {
-      getSessionId: () => o.session,
-      getBranch: () => messages.map((message) => ({ type: 'message', message })),
-      ...(modern ? { buildSessionProjection: () => ({ messages }) } : {}),
-    };
+    const sessionManager = persistedPi(o, messages, modern);
     const ctx = {
       cwd: o.workspace,
       sessionManager,
@@ -213,6 +231,8 @@ for (const modern of [true, false])
       { role: 'assistant', content: [{ type: 'text', text: 'facts' }] },
       { role: 'user', content: 'latest' },
     );
+    fire('agent_start');
+    fire('turn_start');
     const view = fire('context', { messages }).messages;
     assert.deepEqual(view, messages);
     const id = core.find(['facts'])[0].id;
@@ -223,20 +243,32 @@ for (const modern of [true, false])
       usage: { input: 200, cacheRead: 50, cacheWrite: 10, output: 40, cost: { total: 0.01 } },
     };
     messages.push(message);
-    if (modern) fire('message_end', { message });
-    const response = await tool.execute('call', args, null, null, ctx);
-    messages.push({ role: 'toolResult', toolCallId: 'call', content: response.content });
-    fire('turn_end', { message });
+    if (modern) {
+      fire('message_end', { message });
+      const response = await tool.execute('call', args, null, null, ctx);
+      assert.equal(response.details.status, 'prepared');
+      assert.equal(core.status().compaction_count, 0);
+      messages.push({ role: 'toolResult', toolName: tool.name, toolCallId: 'call', isError: false, content: response.content });
+      fire('turn_end', boundary(messages, 4, [5]));
+      assert.equal(core.status().compaction_count, 0);
+    } else {
+      await assert.rejects(tool.execute('call', args, null, null, ctx), /cannot verify a final tool result/);
+      messages.push({ role: 'toolResult', toolName: tool.name, toolCallId: 'call', isError: true, content: [{ type: 'text', text: 'failed' }] });
+      fire('turn_end', boundary(messages, 4, [5]));
+    }
     assert.equal(core.status().requests, 1);
     assert.equal(core.status().input, 260);
     assert.equal(core.status().reportedCost, 0.01);
+    fire('turn_start');
     const projected = fire('context', { messages }).messages;
     assert.equal(projected[0], messages[0]);
-    assert.match(projected[2].content, /<penro_summary/);
-    assert.match(projected.at(-1).content, /<penro_receipt>/);
-    assert.equal(projected.length, 5);
+    if (modern) {
+      assert.match(projected[2].content, /<penro_summary/);
+      assert.match(projected.at(-1).content, /<penro_receipt>/);
+      assert.equal(projected.length, 5);
+    } else assert.deepEqual(projected, messages);
     const threshold = { reason: 'threshold', branchEntries: sessionManager.getBranch() };
-    assert.deepEqual(fire('session_before_compact', threshold), { cancel: true });
+    assert.deepEqual(fire('session_before_compact', threshold), modern ? { cancel: true } : undefined);
     assert.equal(fire('session_before_compact', { ...threshold, reason: 'overflow' }), undefined);
     assert.equal(
       deferStaleThreshold(
@@ -254,11 +286,14 @@ for (const modern of [true, false])
     assert.match(output.content[0].text, /tool-out/);
     fire('session_compact');
     fire('agent_settled');
-    assert.equal(core.status().native_compaction_count, 1);
+    assert.equal(core.status().native_compaction_count, 0);
     assert.match(await command.handler('status', ctx), /latest/);
     assert.match(await command.handler('preset paper-v1', ctx), /active/);
     assert.equal(core.status().policy_core, 'paper-v1');
     assert.equal(tool.parameters, registered);
+    fire('agent_start');
+    fire('turn_start');
+    fire('context', { messages });
     for (const field of ['correction', 'override']) {
       const item = registered.properties.changes.items;
       assert.equal(item.properties[field].type, 'boolean');
@@ -266,7 +301,8 @@ for (const modern of [true, false])
       const change = { start_id: core.view()[0].id, text: 'new', [field]: true };
       messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: field, name: tool.name,
         arguments: { action: 'replace', changes: [change] } }] });
-      await assert.rejects(tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx), /Invalid range/);
+      await assert.rejects(tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx),
+        modern ? /Invalid range/ : /cannot verify a final tool result/);
       messages.pop();
     }
     assert.match(await command.handler('preset experimental', ctx), /experimental active/);
@@ -289,7 +325,7 @@ test('Pi footer and optional panel follow the session without recording usage tw
   ];
   const ctx = {
     cwd: o.workspace,
-    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+    sessionManager: persistedPi(o, messages),
     model: { contextWindow: 128000 },
     ui: {
       setStatus(key: string, text?: string) {
@@ -327,6 +363,8 @@ test('Pi footer and optional panel follow the session without recording usage tw
   hooks.model_select({ model: ctx.model }, ctx);
   assert.match(status(), /0\/256K/);
   assert.match(panel()[0], /active 0\/256K/);
+  hooks.agent_start({}, ctx);
+  hooks.turn_start({}, ctx);
   hooks.context({ messages }, ctx);
   assert.match(panel()[1], /summaries 0 · nodes 2/);
   const args = { action: 'replace', changes: [{ start_id: core.view()[0].id, text: 'summary' }] };
@@ -339,24 +377,31 @@ test('Pi footer and optional panel follow the session without recording usage tw
   assert.match(status(), /42\.1K\/256K \(peak 42\.1K\) · saved 0 · cache 5% · compact 0 · native 0 · offload 0/);
   assert.match(panel()[0], /peak 42\.1K · logical ~42\.1K \(saved 0\) · cache 5%/);
   const response = await tool.execute('edit', args, null, null, ctx);
+  assert.match(status(), /compact 0 · native 0/);
+  messages.push({ role: 'toolResult', toolName: tool.name, toolCallId: 'edit', isError: false, content: response.content });
+  const beforeTurn = statuses.length;
+  hooks.turn_end(boundary(messages, 2, [3]), ctx);
+  assert.equal(statuses.length, beforeTurn + 1);
+  assert.match(status(), /compact 0 · native 0/);
+  hooks.turn_start({}, ctx);
+  hooks.context({ messages }, ctx);
   assert.match(status(), /compact 1 · native 0/);
   assert.match(panel()[1], /compact 1 \(append 1 · fold 0 · del 0\) · native 0 · summaries 1/);
   assert.match(panel()[2], /Replaced/);
-  messages.push({ role: 'toolResult', toolCallId: 'edit', content: response.content });
-  const beforeTurn = statuses.length;
-  hooks.turn_end({ message }, ctx);
-  assert.equal(statuses.length, beforeTurn + 1);
   assert.equal(core.status().requests, 1);
   assert.match(panel()[0], /cache 5%/);
-  hooks.tool_result({ toolName: 'bash', content: [{ type: 'text', text: 'x'.repeat(40000) }] }, ctx);
+  messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: 'out', name: 'bash', arguments: {} }] });
+  const output = hooks.tool_result({ toolName: 'bash', toolCallId: 'out', isError: false,
+    content: [{ type: 'text', text: 'x'.repeat(40000) }] }, ctx);
+  assert.match(status(), /offload 0/);
+  hooks.tool_execution_end({ toolName: 'bash', toolCallId: 'out', isError: false, result: output }, ctx);
+  messages.push({ role: 'toolResult', toolName: 'bash', toolCallId: 'out', isError: false, content: output.content });
+  hooks.turn_end(boundary(messages, 4, [5]), ctx);
+  hooks.turn_start({}, ctx);
+  hooks.context({ messages }, ctx);
   assert.match(status(), /saved [1-9][\d.]*K.*offload 1/);
   assert.match(panel()[0], /logical ~[5-9][\d.]*K \(saved [1-9][\d.]*K\)/);
   assert.match(panel()[1], /offload 1 \(-[1-9][\d.]*K\)/);
-  hooks.session_compact({}, ctx);
-  assert.match(status(), /compact 1 · ⚠ native 1/);
-  assert.match(panel()[1], /⚠ native 1/);
-  assert.equal(notifications.at(-1)?.level, 'info');
-  assert.match(notifications.at(-1)!.text, /host native compaction ran \(#1\)/);
   const beforeSettled = widgets.length;
   hooks.agent_settled({}, ctx);
   assert.equal(widgets.length, beforeSettled + 1);
@@ -451,10 +496,11 @@ test('a persisted native compaction remains linked to the original groups', (t) 
     hooks: Record<string, Function> = {};
   let loop!: PenroLoop;
   const messages: any[] = ['prior', 'kept'].map((content) => ({ role: 'user', content }));
-  const entries = messages.map((message, i) => ({ sourceEntry: { id: 'id' + i }, messages: [message] }));
+  const entries = messages.map((message, i) => ({ sourceEntry: { id: 'id' + i, type: 'message' }, messages: [message] }));
+  const branch = entries.map((row) => row.sourceEntry);
   const ctx = {
     cwd: o.workspace,
-    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ entries, messages }) },
+    sessionManager: { getSessionId: () => o.session, getBranch: () => branch, buildSessionProjection: () => ({ entries, messages }) },
   };
   createPiExtension({ agentDir: o.workspace, onCore: (c) => (loop = c) })({
     on: (n: string, f: Function) => (hooks[n] = f),
@@ -462,7 +508,8 @@ test('a persisted native compaction remains linked to the original groups', (t) 
   });
   hooks.session_before_compact({ reason: 'manual', preparation: { firstKeptEntryId: 'id1' } }, ctx);
   assert.equal(loop.history().length, 0);
-  const compactionEntry = { id: 'saved', firstKeptEntryId: 'id1', summary: 'native summary' };
+  const compactionEntry = { id: 'saved', type: 'compaction', firstKeptEntryId: 'id1', summary: 'native summary' };
+  branch.push(compactionEntry);
   messages[0] = { role: 'compactionSummary', summary: compactionEntry.summary };
   entries[0] = { sourceEntry: compactionEntry, messages: [messages[0]] };
   hooks.session_compact({ compactionEntry }, ctx);
@@ -537,7 +584,7 @@ test('Pi appends a factual correction without rewriting the prefix or recording 
   ];
   const ctx = {
     cwd: o.workspace,
-    sessionManager: { getSessionId: () => o.session, buildSessionProjection: () => ({ messages }) },
+    sessionManager: persistedPi(o, messages),
   };
   createPiExtension({
     agentDir: o.workspace, preset: 'experimental', fidelityContract: true,
@@ -556,15 +603,20 @@ test('Pi appends a factual correction without rewriting the prefix or recording 
   const project = () => hooks.context({ messages }, ctx).messages;
   project();
   const [summary] = core.replace([{ start_id: core.view()[0].id, text: '41 rows' }]).messages;
+  hooks.agent_start({}, ctx);
+  hooks.turn_start({}, ctx);
   const prefix = project();
   const args = { action: 'replace', changes: [{ start_id: summary.id, text: '42 rows', correction: true }] };
   messages.push({ role: 'assistant', content: [{ type: 'toolCall', name: tool.name, id: 'fix', arguments: args }] });
   const statuses: string[] = [];
   const ui = { setStatus: (_: string, text: string) => statuses.push(text) };
   const response = await tool.execute('fix', args, null, null, { ...ctx, ui });
+  assert.equal(response.details.status, 'prepared');
+  messages.push({ role: 'toolResult', toolName: tool.name, toolCallId: 'fix', isError: false, content: response.content });
+  hooks.turn_end(boundary(messages, 2, [3]), ctx);
+  hooks.turn_start({}, ctx);
+  const next = hooks.context({ messages }, { ...ctx, ui }).messages;
   assert.match(statuses.at(-1)!, /compact 1/);
-  messages.push({ role: 'toolResult', toolCallId: 'fix', content: response.content });
-  const next = project();
   assert.deepEqual(next.slice(0, prefix.length), prefix);
   assert.match(next.at(-2).content, /Correction.*42 rows/);
   assert.match(next.at(-1).content, /penro_receipt/);

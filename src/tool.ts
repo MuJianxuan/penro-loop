@@ -75,6 +75,7 @@ export function validatePenroContextArgs(args: unknown): 'find' | 'replace' {
         'Invalid penro_context arguments: omit "queries" when action is "replace" (pass only action and changes).',
       );
     }
+    if (!Array.isArray(record.changes) || !record.changes.length) throw Error('No selected changes');
     return 'replace';
   }
   throw Error('Invalid penro_context action: expected "find" or "replace".');

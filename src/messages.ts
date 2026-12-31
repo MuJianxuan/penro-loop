@@ -39,6 +39,7 @@ export interface Node {
   complete: boolean;
   commit?: string;
   hostKey?: string;
+  receiptFrom?: string;
 }
 
 export interface Edit {
@@ -52,6 +53,12 @@ export interface Edit {
   target?: string;
   /** Atomic multi-part edit group; either every member applies in order or none does. */
   batch?: string;
+  receiptNode?: string;
+  managed?: string;
+}
+
+export function editOutputs(edit: Edit): string[] {
+  return [edit.replacement, edit.receiptNode].filter((id): id is string => Boolean(id));
 }
 
 export interface HostScope {
@@ -161,8 +168,7 @@ export function applyEdit(current: string[], edit: Edit, strict = false): string
     const at = current.indexOf(edit.sources[0]);
     if (at < 0 || at + edit.sources.length > current.length) return current;
     for (let i = 0; i < edit.sources.length; i++) if (current[at + i] !== edit.sources[i]) return current;
-    if (edit.replacement === null) return current.toSpliced(at, edit.sources.length);
-    return current.toSpliced(at, edit.sources.length, edit.replacement);
+    return current.toSpliced(at, edit.sources.length, ...editOutputs(edit));
   }
   const sources = new Set(edit.sources);
   const remaining: string[] = [];
@@ -173,7 +179,7 @@ export function applyEdit(current: string[], edit: Edit, strict = false): string
     } else remaining.push(id);
   }
   if (insertion < 0) return current;
-  if (edit.replacement) remaining.splice(insertion, 0, edit.replacement);
+  remaining.splice(insertion, 0, ...editOutputs(edit));
   return remaining;
 }
 
@@ -238,11 +244,21 @@ export function replayEdits(state: State, replay?: HostReplay): { ids: string[];
       if (seenBatches.has(edit.batch)) continue;
       seenBatches.add(edit.batch);
       const members = batches.get(edit.batch)!;
-      const preFlow = [...flow];
-      if (!members.length || !members.every((member) => completeInFlow(preFlow, member))) continue;
+      if (!members.length || !members.every((member) => completeInFlow(flow, member))) continue;
+      if (members.some((member) => member.receiptNode)) {
+        const protectedIds = requestIds(flow, (id) => state.nodes[id]);
+        if (members.some((member) => member.sources.some((source) => protectedIds.has(source)))) continue;
+      }
+      let next = flow;
+      let complete = true;
       for (const member of members) {
-        flow = applyEdit(flow, member, Boolean(ctx?.strict));
-        applied.push(member);
+        const updated = applyEdit(next, member, true);
+        if (updated === next) { complete = false; break; }
+        next = updated;
+      }
+      if (complete) {
+        flow = next;
+        applied.push(...members);
       }
       continue;
     }
@@ -277,19 +293,25 @@ export function isReceiptGroup(messages: readonly Message[] | undefined): boolea
   return Boolean(messages?.length) && messages!.every((message) => message.receipt === true);
 }
 
-/** Protect trailing receipt-shaped user groups and the last explicit request before them. */
-export function protectedRequestIds(groups: readonly { id: string; messages?: Message[] }[]): Set<string> {
+type RequestGroup = { id: string; messages?: Message[] };
+
+function requestIds<T>(items: readonly T[], groupFor: (item: T) => RequestGroup | undefined): Set<string> {
   const protectedIds = new Set<string>();
-  for (let index = groups.length - 1; index >= 0; index--) {
-    const messages = groups[index].messages;
-    if (!messages?.length || isReceiptGroup(messages)) continue;
-    if (messages.some(isExplicitUserRequest)) {
-      protectedIds.add(groups[index].id);
+  for (let index = items.length - 1; index >= 0; index--) {
+    const group = groupFor(items[index]);
+    if (!group?.messages?.length || isReceiptGroup(group.messages)) continue;
+    if (group.messages.some(isExplicitUserRequest)) {
+      protectedIds.add(group.id);
       break;
     }
-    if (messages.some(isAmbiguousReceipt)) protectedIds.add(groups[index].id);
+    if (group.messages.some(isAmbiguousReceipt)) protectedIds.add(group.id);
   }
   return protectedIds;
+}
+
+/** Protect trailing receipt-shaped user groups and the last explicit request before them. */
+export function protectedRequestIds(groups: readonly RequestGroup[]): Set<string> {
+  return requestIds(groups, (group) => group);
 }
 
 export function selectRange(current: string[], start: string, end: string): string[] {

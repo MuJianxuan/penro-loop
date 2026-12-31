@@ -19,6 +19,8 @@ import { boundaries } from './lookup.ts';
 import { readable } from './structure-view.ts';
 
 type Original = { id: string; revision: string; first_line: number; last_line: number; complete: boolean };
+type Fact = { key: string; node: any };
+type Staged = Map<string, { facts: Fact[]; version?: string; adoptedFacts?: Fact[] }>;
 type ViewState = {
   sourceOffset: number;
   fileSize: bigint;
@@ -27,6 +29,7 @@ type ViewState = {
   lines: number;
   seen: Set<string>;
   records: Original[];
+  staged: Staged;
 };
 const views = new WeakMap<Runtime, ViewState>();
 const HEADER = /^@@ ([rx]\d+) revision=([a-f0-9]+) body_lines=(\d+)$/;
@@ -52,14 +55,8 @@ function statFile(file: string): { size: bigint; mtime: bigint; ino: bigint } | 
   }
 }
 
-function scanLog(root: string): { text: string; records: Original[] } {
-  const source = join(root, 'history.jsonl');
-  if (!existsSync(source)) return { text: '', records: [] };
-  let text = '';
-  const records: Original[] = [];
-  const seen = new Set<string>();
-  let cursor = 0;
-  for (const line of readFileSync(source, 'utf8').split('\n')) {
+function scanFacts(source: string, log: string, staged: Staged, collect: (fact: Fact) => void) {
+  for (const line of log.split('\n')) {
     if (!line) continue;
     let event: any;
     try {
@@ -69,9 +66,42 @@ function scanLog(root: string): { text: string; records: Original[] } {
         `Readable projection blocked: malformed history record at ${source}: ${errorText(error)}. Archive is preserved; rebuild a copy before retrying.`,
       );
     }
-    if (event?.kind !== 'fact' || !event.node?.complete || seen.has(event.key)) continue;
+    if (event?.kind === 'fact' && event.node?.complete) {
+      if (!event.stagedBy) collect(event);
+      else {
+        const pending = staged.get(event.stagedBy);
+        staged.set(event.stagedBy, { ...pending, facts: [...(pending?.facts ?? []), event] });
+      }
+    } else if (event?.kind === 'version' && event.value?.stagedBy) {
+      const pending = staged.get(event.value.stagedBy);
+      if (pending) staged.set(event.value.stagedBy, {
+        ...pending, version: event.value.id,
+        adoptedFacts: pending.facts.filter((fact) => event.value.refs?.[fact.node.id] === fact.key),
+      });
+    } else if (event?.kind === 'adopt' && event.managed?.action === 'commit') {
+      const pending = staged.get(event.managed.id);
+      if (pending?.version === event.version) {
+        pending?.adoptedFacts?.forEach(collect);
+        staged.delete(event.managed.id);
+      }
+    } else if (event?.kind === 'managed' && event.record?.action === 'stop') {
+      staged.delete(event.record.id);
+    }
+  }
+}
+
+function scanLog(root: string): { text: string; records: Original[]; staged: Staged } {
+  const source = join(root, 'history.jsonl');
+  const records: Original[] = [], staged: Staged = new Map();
+  if (!existsSync(source)) return { text: '', records, staged };
+  let text = '';
+  const seen = new Set<string>();
+  let cursor = 0;
+  const log = readFileSync(source, 'utf8');
+  scanFacts(source, log.slice(0, log.lastIndexOf('\n') + 1), staged, (event) => {
+    if (seen.has(event.key)) return;
     const body = bodyOf(event.node);
-    if (body === undefined) continue;
+    if (body === undefined) return;
     const count = body.split('\n').length;
     text += `@@ ${event.node.id} revision=${event.key} body_lines=${count}\n${body}\n`;
     records.push({
@@ -83,8 +113,8 @@ function scanLog(root: string): { text: string; records: Original[] } {
     });
     cursor += count + 1;
     seen.add(event.key);
-  }
-  return { text, records };
+  });
+  return { text, records, staged };
 }
 
 function parseProjection(text: string): Original[] | undefined {
@@ -220,20 +250,11 @@ export function refreshOrganization(core: Runtime): Original[] {
     let addition = '';
     let cursor = state.lines;
     const records = [...state.records];
-    const seen = new Set(state.seen);
-    for (const line of chunk.toString('utf8').split('\n')) {
-      if (!line) continue;
-      let event: any;
-      try {
-        event = JSON.parse(line);
-      } catch (error) {
-        throw Error(
-          `Readable projection blocked: malformed history record at ${source}: ${errorText(error)}. Archive is preserved; rebuild a copy before retrying.`,
-        );
-      }
-      if (event?.kind !== 'fact' || !event.node?.complete || seen.has(event.key)) continue;
+    const seen = new Set(state.seen), staged = new Map(state.staged);
+    scanFacts(source, chunk.toString('utf8'), staged, (event) => {
+      if (seen.has(event.key)) return;
       const body = bodyOf(event.node);
-      if (body === undefined) continue;
+      if (body === undefined) return;
       const count = body.split('\n').length;
       addition += `@@ ${event.node.id} revision=${event.key} body_lines=${count}\n${body}\n`;
       records.push({
@@ -245,7 +266,7 @@ export function refreshOrganization(core: Runtime): Original[] {
       });
       cursor += count + 1;
       seen.add(event.key);
-    }
+    });
     if (addition) appendProjection(file, addition, state.fileSize);
     const nextDest = statFile(file);
     if (!nextDest) throw Error(`Readable projection disappeared at ${file}; retry sync.`);
@@ -257,6 +278,7 @@ export function refreshOrganization(core: Runtime): Original[] {
       lines: cursor,
       seen,
       records,
+      staged,
     });
     return records;
   }
@@ -286,6 +308,7 @@ export function refreshOrganization(core: Runtime): Original[] {
       lines: expected.records.at(-1)?.last_line ?? 0,
       seen: new Set(expected.records.map((record) => record.revision)),
       records: expected.records,
+      staged: expected.staged,
     });
   return expected.records;
 }

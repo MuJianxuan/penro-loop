@@ -1,4 +1,5 @@
-import { PenroLoop, type ContextOptions } from '../src/spi.ts';
+import { ManagedPenroLoop } from '../src/managed.ts';
+import type { ContextOptions } from '../src/spi.ts';
 import { SessionCache } from './pi-cache.ts';
 
 function counters(cache: SessionCache) {
@@ -17,9 +18,7 @@ function counters(cache: SessionCache) {
   return initial;
 }
 
-// Pi owns its persisted baseline, just as DSH owns its own persisted telemetry.
-// The shared SPI continues to report only events observed by this instance.
-export class PiSession extends PenroLoop {
+export class PiSession extends ManagedPenroLoop {
   private readonly cache: SessionCache;
   private readonly base: ReturnType<typeof counters>;
 
@@ -29,7 +28,13 @@ export class PiSession extends PenroLoop {
     this.base = counters(this.cache);
   }
 
-  private totals(live: ReturnType<PenroLoop['status']>) {
+  resetUserTurns(count: number): void {
+    if (count) this.measured(() => {
+      for (let i = 0; i < count; i++) this.engine.userTurn();
+    });
+  }
+
+  private totals(live: ReturnType<ManagedPenroLoop['status']>) {
     const totals = { ...this.base };
     for (const key of Object.keys(totals) as (keyof typeof totals)[]) totals[key] += live[key];
     return totals;
@@ -43,20 +48,20 @@ export class PiSession extends PenroLoop {
       logicalInput: live.input === undefined ? undefined : live.input + savedTokens };
   }
 
-  override replace(...args: Parameters<PenroLoop['replace']>) {
+  override replace(...args: Parameters<ManagedPenroLoop['replace']>) {
     const result = super.replace(...args);
-    this.cache.write(this.totals(super.status()));
+    this.cache.write(this.totals(this.legacyStatus()));
     return result;
   }
 
-  override nativeCompacted(...args: Parameters<PenroLoop['nativeCompacted']>) {
+  override nativeCompacted(...args: Parameters<ManagedPenroLoop['nativeCompacted']>) {
     super.nativeCompacted(...args);
-    this.cache.write(this.totals(super.status()));
+    this.cache.write(this.totals(this.legacyStatus()));
   }
 
-  override maybeOffloadToolOutput(...args: Parameters<PenroLoop['maybeOffloadToolOutput']>) {
+  override maybeOffloadToolOutput(...args: Parameters<ManagedPenroLoop['maybeOffloadToolOutput']>) {
     const result = super.maybeOffloadToolOutput(...args);
-    if (result) this.cache.write(this.totals(super.status()));
+    if (result) this.cache.write(this.totals(this.legacyStatus()));
     return result;
   }
 }

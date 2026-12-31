@@ -12,7 +12,7 @@ export interface ToolOutput {
   command?: string;
   isError?: boolean;
 }
-export function offload(
+export function prepareOffload(
   engine: UnifiedExpectedValueEngine,
   root: string,
   prefix: string,
@@ -63,7 +63,16 @@ export function offload(
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
       throw error;
     }
-    engine.recordBashIngressOffload(total - size, ref);
-    return { preview, file, savedTokens: total - size };
+    return { preview, file, ref, savedTokens: total - size };
   }
+}
+
+export type ToolPreview = NonNullable<ReturnType<typeof prepareOffload>>;
+
+export function offload(...args: Parameters<typeof prepareOffload>) {
+  const prepared = prepareOffload(...args);
+  if (!prepared) return;
+  const { ref, ...result } = prepared;
+  args[0].recordBashIngressOffload(result.savedTokens, ref);
+  return result;
 }

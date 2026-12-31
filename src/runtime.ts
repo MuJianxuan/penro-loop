@@ -1,11 +1,15 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { replacementReceipt } from './prompts.ts';
+import { receiptMessage, replacementReceipt } from './prompts.ts';
+import type { HostedBinding, HostedIntent, HostedReady, ManagedAdoption } from './managed-records.ts';
 import { resolve } from 'node:path';
 import {
   currentIds,
   groupMessages,
   isComplete,
   editAllowed,
+  editOutputs,
+  protectedRequestIds,
   messageIdentity,
   messageSlices,
   replayEdits,
@@ -28,11 +32,24 @@ export interface Change {
 }
 
 const hostIdentity = (id: string) => JSON.stringify([id, '']);
+const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function factKey(node: Node): string {
+  const { commit: _, ...fact } = node;
+  return hash(fact);
+}
 
 export interface PreparedReplace {
   messages: Node[];
   commit: string;
   changes: Edit[];
+}
+
+export interface LegacyReceiptBatch {
+  receipt: string;
+  assistant: string;
+  self: string;
+  edits: Edit[];
 }
 
 export class Runtime {
@@ -43,6 +60,7 @@ export class Runtime {
   private state: State;
   private readonly workspace: string;
   private host?: HostReplay;
+  private nativeBinding?: { key: string; sources: [string, string][] };
   private warnings = new Map<string, string>();
   private warned = new Set<string>();
   private readonly fingerprints = new WeakMap<Node, { raw?: string; canonical?: string }>();
@@ -167,7 +185,7 @@ export class Runtime {
     for (const id of visibleIds) pushPreference(id);
     for (const edit of replayResult.edits) {
       for (const source of edit.sources) pushPreference(source);
-      if (edit.replacement) pushPreference(edit.replacement);
+      for (const id of editOutputs(edit)) pushPreference(id);
     }
     for (const id of state.base) pushPreference(id);
     for (const id of preference) {
@@ -343,8 +361,8 @@ export class Runtime {
     return this.commitPrepared(this.prepareCorrection(target, text, callId));
   }
 
-  private commitAdopted(candidate: State, summaries: Node[]): string {
-    const commit = this.storage.commit(candidate, summaries, { adopt: true });
+  private commitAdopted(candidate: State, summaries: Node[], managed?: ManagedAdoption): string {
+    const commit = this.storage.commit(candidate, summaries, { adopt: true, managed });
     const saved = this.storage.readVersion(commit);
     this.state = saved;
     if (!this.state.nativeKeys?.length) delete this.state.nativeKeys;
@@ -600,6 +618,153 @@ export class Runtime {
     return prepared;
   }
 
+  describeHosted(prepared: PreparedReplace, binding: HostedBinding, id: string): HostedIntent {
+    const internal = this.resolvePrepared(prepared);
+    const self = this.view().at(-1);
+    const assistant = self?.messages?.[0];
+    const changes = prepared.changes;
+    const selfEdits = changes.filter((edit) => self && edit.sources.includes(self.id));
+    if (!self || self.complete || self.messages?.length !== 1 || !assistant ||
+        assistant.id !== binding.assistant || assistant.role !== 'assistant' ||
+        assistant.calls?.length !== 1 || assistant.calls[0] !== binding.callId ||
+        selfEdits.length !== 1 || selfEdits[0].sources.length !== 1)
+      throw Error('Cannot bind the staged replacement to the current top-level call. Context unchanged.');
+    const receipt = internal.candidate.receipts?.[binding.callId];
+    if (!receipt || !this.context()?.strict) throw Error('Cannot stage replacement without a strict host projection.');
+    const facts = Object.fromEntries(changes.flatMap((edit) => [...edit.sources, ...(edit.target ? [edit.target] : [])])
+      .filter((source) => source !== self.id)
+      .map((source) => [source, factKey(this.state.nodes[source])]));
+    return {
+      ...binding, id, session: this.state.session, expectedActive: internal.expectedActive,
+      self: self.id, assistantHash: hash(assistant), facts,
+      changes: structuredClone(changes), summaries: structuredClone(internal.summaries), receipt,
+      ...(binding.host === 'pi' ? { receiptNode: `x${String(internal.candidate.nextId).padStart(6, '0')}` } : {}),
+      text: `Penro replacement prepared (${id}). Adoption depends on the host's final result.`,
+    };
+  }
+
+  private hostedCandidate(intent: HostedIntent, ready: HostedReady, requireLive: boolean): State {
+    if (this.storage.activeVersion() !== intent.expectedActive)
+      throw Error('Replacement baseline changed before host settlement. Context unchanged.');
+    const replay = this.context();
+    if (requireLive && (!replay?.strict || (intent.host === 'pi' &&
+        (!ready.boundary || !replay.scope?.branch.includes(ready.boundary)))))
+      throw Error('The final result is no longer on the active host branch. Context unchanged.');
+    const state = this.state;
+    const nodes = { ...state.nodes };
+    for (const [source, key] of Object.entries({ ...intent.facts, [intent.self]: ready.selfFact })) {
+      const current = nodes[source];
+      if (current && factKey(current) === key) continue;
+      const archived = !requireLive && !current ? this.storage.fact(key) : undefined;
+      if (!archived || archived.id !== source || !archived.complete)
+        throw Error(`Replacement source changed before settlement: ${source}. Context unchanged.`);
+      nodes[source] = archived;
+    }
+    for (const summary of intent.summaries) {
+      if (Object.hasOwn(nodes, summary.id)) throw Error(`Staged summary ID conflict: ${summary.id}. Context unchanged.`);
+      nodes[summary.id] = summary;
+    }
+    if (intent.receiptNode) {
+      const id = intent.receiptNode;
+      if (Object.hasOwn(nodes, id)) throw Error(`Staged receipt ID conflict: ${id}. Context unchanged.`);
+      nodes[id] = {
+        id, complete: true, sources: [intent.self], receiptFrom: ready.result,
+        messages: [{ id: `receipt:${intent.id}`, role: 'user', content: receiptMessage(intent.receipt), receipt: true }],
+      };
+    }
+    const changes = intent.changes.map((edit): Edit => {
+      const { branch: _, ...change } = edit;
+      return {
+        ...change,
+        managed: intent.id,
+        ...(ready.boundary ? { branch: ready.boundary } : {}),
+        ...(intent.receiptNode && edit.sources.includes(intent.self) ? { receiptNode: intent.receiptNode } : {}),
+      };
+    });
+    const candidate: State = {
+      ...state, nodes, edits: [...state.edits, ...changes],
+      nextId: Math.max(state.nextId, this.storage.minNextId()),
+      strict: true, scope: replay?.scope,
+    };
+    if (requireLive) {
+      const preceding = currentIds(state, replay).map((id) => state.nodes[id]);
+      const protectedIds = protectedRequestIds(preceding);
+      if (changes.some((edit) => edit.sources.some((id) => protectedIds.has(id))))
+        throw Error('A replacement source now contains the latest user request. Context unchanged.');
+      const applied = replayEdits(candidate, replay).edits.filter((edit) => edit.managed === intent.id);
+      if (applied.length !== changes.length)
+        throw Error('The complete replacement batch no longer fits the live projection. Context unchanged.');
+    }
+    return candidate;
+  }
+
+  previewHosted(intent: HostedIntent, result: string, boundary?: string) {
+    const self = this.state.nodes[intent.self];
+    const [assistant, response] = self?.messages ?? [];
+    if (!self?.complete || self.messages?.length !== 2 || !assistant || !response ||
+        hash(assistant) !== intent.assistantHash || response.id !== result ||
+        response.role !== 'toolResult' || response.resultFor !== intent.callId || response.isError === true ||
+        !((typeof response.content === 'string' && response.content === intent.text) ||
+          (Array.isArray(response.content) && response.content.length === 1 &&
+            response.content[0].type === 'text' && response.content[0].text === intent.text)))
+      throw Error('The final host result did not confirm the prepared replacement. Context unchanged.');
+    const ready: HostedReady = { result, boundary, selfFact: factKey(self) };
+    const candidate = this.hostedCandidate(intent, ready, true);
+    return { ready, changes: structuredClone(candidate.edits.slice(-intent.changes.length)), messages: this.viewOf(candidate) };
+  }
+
+  commitHosted(intent: HostedIntent, ready: HostedReady) {
+    const candidate = this.hostedCandidate(intent, ready, intent.host === 'pi');
+    const commit = this.commitAdopted(candidate, intent.summaries, { action: 'commit', id: intent.id });
+    return { messages: this.view(), changes: structuredClone(candidate.edits.slice(-intent.changes.length)), commit, receipt: intent.receipt };
+  }
+
+  quarantineHosted(id: string, reason: string): void {
+    const candidate = { ...this.state, edits: this.state.edits.filter((edit) => edit.managed !== id) };
+    this.commitAdopted(candidate, [], { action: 'quarantine', id, reason });
+  }
+
+  private legacyReceiptBatch(callId: string, edits: Edit[]): LegacyReceiptBatch | undefined {
+    const receipt = this.state.receipts?.[callId];
+    const selfEdit = edits.at(-1);
+    if (typeof receipt !== 'string' || !receipt || !selfEdit || selfEdit.sources.length !== 1 ||
+        edits.some((edit) => edit.managed !== undefined || edit.receiptNode !== undefined)) return;
+    const self = selfEdit.sources[0];
+    const assistant = this.state.nodes[self]?.messages?.[0];
+    if (assistant?.role === 'assistant' && assistant.calls?.length === 1 && assistant.calls[0] === callId)
+      return { receipt, assistant: assistant.id, self, edits };
+  }
+
+  legacyReceiptBatches(): Map<string, LegacyReceiptBatch> {
+    const batches = new Map<string, Edit[]>();
+    const metadata = Object.entries(this.state.receiptMeta ?? {}).filter(([, meta]) => meta.batch);
+    if (!metadata.length) return new Map();
+    const wanted = new Set(metadata.map(([, meta]) => meta.batch));
+    for (const edit of this.state.edits) {
+      if (edit.batch === undefined || !wanted.has(edit.batch)) continue;
+      const batch = batches.get(edit.batch);
+      if (batch) batch.push(edit);
+      else batches.set(edit.batch, [edit]);
+    }
+    const legacy = new Map<string, LegacyReceiptBatch>();
+    for (const [callId, meta] of metadata) {
+      const batch = this.legacyReceiptBatch(callId, batches.get(meta.batch!) ?? []);
+      if (batch) legacy.set(callId, structuredClone(batch));
+    }
+    return legacy;
+  }
+
+  quarantineLegacy(callId: string, assistant: string): boolean {
+    const batch = this.state.receiptMeta?.[callId]?.batch;
+    if (!batch || this.legacyReceiptBatch(callId, this.state.edits.filter((edit) => edit.batch === batch))?.assistant !== assistant)
+      return false;
+    const receipts = { ...this.state.receipts }, receiptMeta = { ...this.state.receiptMeta };
+    delete receipts[callId];
+    delete receiptMeta[callId];
+    this.commitAdopted({ ...this.state, receipts, receiptMeta, edits: this.state.edits.filter((edit) => edit.batch !== batch) }, []);
+    return true;
+  }
+
   adopt(commit: string): void {
     const saved = this.storage.readVersion(commit);
     this.storage.activate(commit);
@@ -623,8 +788,9 @@ export class Runtime {
   recordNativeKey(key: string): void {
     if (this.hasNativeKey(key)) return;
     const keys = [...new Set([...(this.state.nativeKeys ?? []), ...this.storage.allNativeKeys(), key])];
-    this.state = { ...this.state, nativeKeys: keys };
-    this.storage.publish(this.state);
+    const candidate = { ...this.state, nativeKeys: keys };
+    this.storage.publish(candidate);
+    this.state = candidate;
     this.collectStorageIssue();
   }
 
@@ -859,9 +1025,24 @@ export class Runtime {
       memo.set(memoKey, null);
       return null;
     };
-    const matchedBaseIds = matchFrom(0, 0);
-    if (!matchedBaseIds || !matchedBaseIds.length) return false;
-    const basePrefixIds = matchedBaseIds;
+    const bindingKey = strict && saved.branch
+      ? hash([saved.checkpointId, saved.key, saved.branch, saved.summary, saved.prefixIds, saved.retainedIds])
+      : undefined;
+    const pending = this.nativeBinding;
+    const rawSlots = pending && bindingKey === pending.key && saved.branch && replay?.scope?.branch.includes(saved.branch)
+      ? baseIds.filter((id) => {
+          const messages = state.nodes[id]?.messages;
+          const message = messages?.[0];
+          return messages?.length === 1 && message?.id === saved.key &&
+            message.role === 'compactionSummary' && message.content === saved.summary;
+        })
+      : [];
+    const recovered = rawSlots.length === 1 && pending?.sources.every(([id, fact]) => {
+      const node = state.nodes[id];
+      return node && factKey(node) === fact;
+    }) ? pending.sources.map(([id]) => id) : undefined;
+    const basePrefixIds = recovered ?? matchFrom(0, 0);
+    if (!basePrefixIds?.length) return false;
     for (const id of basePrefixIds) {
       for (const source of expandedSources(id))
         if (retained.has(messageIdentity(source))) return false;
@@ -890,21 +1071,26 @@ export class Runtime {
     };
     const edit: Edit = { sources: [...basePrefixIds], replacement: id, order };
     if (boundary) edit.branch = boundary;
+    if (recovered) candidate.base = candidate.base.map((base) => base === rawSlots[0] ? id : base);
     candidate.edits.push(edit);
     const dedupeKey = saved.checkpointId ?? saved.key;
     candidate.nativeKeys = [...new Set([...(candidate.nativeKeys ?? []), ...this.storage.allNativeKeys(), dedupeKey])];
     if (strict) {
       candidate.strict = true;
       if (replay?.scope)
-        candidate.scope = {
-          branch:
-            saved.branch && !replay.scope.branch.includes(saved.branch)
-              ? [...replay.scope.branch, saved.branch]
-              : [...replay.scope.branch],
-          boundary: saved.branch ?? replay.scope.boundary,
-        };
+        candidate.scope = saved.branch && !replay.scope.branch.includes(saved.branch)
+          ? { branch: [...replay.scope.branch, saved.branch], boundary: saved.branch }
+          : { branch: [...replay.scope.branch], boundary: replay.scope.boundary };
     }
-    this.commitAdopted(candidate, [candidate.nodes[id]]);
+    try {
+      this.commitAdopted(candidate, [candidate.nodes[id]]);
+    } catch (error) {
+      if (bindingKey) this.nativeBinding = {
+        key: bindingKey, sources: basePrefixIds.map((base) => [base, factKey(state.nodes[base])]),
+      };
+      throw error;
+    }
+    this.nativeBinding = undefined;
     return true;
   }
 
@@ -1027,7 +1213,7 @@ export class Runtime {
     const edits = replayed.edits;
     for (const edit of edits) {
       for (const source of edit.sources) addNode(source);
-      if (edit.replacement) addNode(edit.replacement);
+      editOutputs(edit).forEach(addNode);
     }
     const finalNodes: Record<string, Node> = {};
     for (const id of Object.keys(state.nodes)) if (kept.has(id)) finalNodes[id] = state.nodes[id];

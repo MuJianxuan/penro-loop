@@ -2,6 +2,8 @@ import {
   appendFileSync,
   chmodSync,
   closeSync,
+  constants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -16,10 +18,11 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { currentIds, replayEdits, sourceMessages, type HostScope, type Node, type State } from './messages.ts';
+import { currentIds, editOutputs, replayEdits, sourceMessages, type HostScope, type Node, type State } from './messages.ts';
+import type { AdoptedPreview, HostedEntry, ManagedAdoption, ManagedRecord } from './managed-records.ts';
 
 type Meta = Omit<State, 'nodes' | 'commit'>;
-type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string> };
+type Version = { id: string; parent?: string; meta: Meta; refs: Record<string, string>; stagedBy?: string };
 type Live = {
   session: string;
   nextId: number;
@@ -29,11 +32,12 @@ type Live = {
   nativeKeys?: string[];
 };
 type Event =
-  | { kind: 'fact'; key: string; node: Node }
+  | { kind: 'fact'; key: string; node: Node; stagedBy?: string }
   | { kind: 'original'; id: string; key: string }
   | { kind: 'live'; value: Live }
   | { kind: 'version'; value: Version }
-  | { kind: 'adopt'; version: string };
+  | { kind: 'adopt'; version: string; managed?: ManagedAdoption }
+  | { kind: 'managed'; record: ManagedRecord };
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -63,6 +67,7 @@ export class Storage {
   private readonly historyFile: string;
   private facts = new Map<string, Node>();
   private latestFacts = new Map<string, Node>();
+  private readonly stagedByFact = new Map<string, string>();
   private originals = new Map<string, string>();
   private saved = new Map<string, Version>();
   private live: Live | undefined;
@@ -72,9 +77,13 @@ export class Storage {
   private liveSeq = 0;
   private readonly originalSeqs = new Map<string, number>();
   private readonly originalHistory: Array<{ seq: number; id: string; key: string }> = [];
-  private readonly liveNativeKeys = new Set<string>();
+  private readonly nativeKeys = new Set<string>();
+  private readonly indexedNativeVersions = new Set<string>();
   private readonly knownNodeIds = new Set<string>();
   private readonly adoptedVersions: string[] = [];
+  private readonly hosted = new Map<string, HostedEntry>();
+  private readonly offloads = new Map<string, AdoptedPreview>();
+  private hasManagedRecords = false;
   private readonly timeline: Array<{ version?: Version; live?: Live; seq: number }> = [];
   private sequence = 0;
   private lastVersion = 0;
@@ -111,16 +120,11 @@ export class Storage {
   }
 
   hasNativeKey(key: string): boolean {
-    return this.allNativeKeys().includes(key);
+    return this.nativeKeys.has(key);
   }
 
   allNativeKeys(): string[] {
-    const keys = new Set<string>();
-    for (const id of this.candidateVersions()) {
-      for (const key of this.saved.get(id)?.meta.nativeKeys ?? []) keys.add(key);
-    }
-    for (const key of this.liveNativeKeys) keys.add(key);
-    return [...keys];
+    return [...this.nativeKeys];
   }
 
   private corrupt(reason: string): Error {
@@ -204,7 +208,8 @@ export class Storage {
           throw Error(`conflicting fact for key ${event.key}`);
       }
       this.facts.set(event.key, event.node);
-      this.latestFacts.set(event.node.id, event.node);
+      if (event.stagedBy) this.stagedByFact.set(event.key, event.stagedBy);
+      else this.latestFacts.set(event.node.id, event.node);
       this.knownNodeIds.add(event.node.id);
       seenId(event.node.id);
     } else if (event.kind === 'original') {
@@ -244,10 +249,38 @@ export class Storage {
       this.timeline.push({ version, seq: this.sequence });
       this.lastVersion = Math.max(this.lastVersion, Number(version.id.slice(1)));
     } else if (event.kind === 'adopt') {
-      if (!this.saved.has(event.version)) throw Error(`adopted version ${event.version} is missing`);
+      const version = this.saved.get(event.version);
+      if (!version) throw Error(`adopted version ${event.version} is missing`);
+      if (version.stagedBy && (event.managed?.action !== 'commit' || event.managed.id !== version.stagedBy))
+        throw Error(`version ${event.version} requires its managed terminal record`);
+      if (event.managed) {
+        const managed = this.hosted.get(event.managed.id);
+        if (event.managed.action === 'commit' && managed?.status === 'ready') {
+          if (version.stagedBy && (version.parent !== managed.intent.expectedActive ||
+              version.parent !== this.active || version.meta.session !== managed.intent.session ||
+              version.refs[managed.intent.self] !== managed.ready?.selfFact))
+            throw Error(`managed terminal record does not match version ${event.version}`);
+          for (const key of Object.values(version.refs)) {
+            if (this.stagedByFact.get(key) !== event.managed.id) continue;
+            const fact = this.facts.get(key)!;
+            this.latestFacts.set(fact.id, fact);
+            this.stagedByFact.delete(key);
+          }
+          this.hosted.set(event.managed.id, { ...managed, status: 'adopted', commit: event.version });
+        } else if (event.managed.action === 'quarantine' && managed?.status === 'adopted') {
+          this.hosted.set(event.managed.id, { ...managed, status: 'stopped', reason: event.managed.reason });
+        } else throw Error(`invalid managed adoption for ${event.managed.id}`);
+      }
       this.active = event.version;
       this.adoptSeq = this.sequence;
       this.adoptedVersions.push(event.version);
+      for (let id: string | undefined = event.version; id && !this.indexedNativeVersions.has(id);) {
+        const version = this.saved.get(id);
+        if (!version) break;
+        this.indexedNativeVersions.add(id);
+        for (const key of version.meta.nativeKeys ?? []) this.nativeKeys.add(key);
+        id = version.parent;
+      }
       seenId(event.version);
     } else if (event.kind === 'live') {
       const value = event.value;
@@ -263,11 +296,74 @@ export class Storage {
       }
       this.live = value;
       this.liveHistory.push(value);
-      for (const key of value.nativeKeys ?? []) this.liveNativeKeys.add(key);
+      for (const key of value.nativeKeys ?? []) this.nativeKeys.add(key);
       this.timeline.push({ live: value, seq: this.sequence });
       this.liveSeq = this.sequence;
       for (const id of value.base) seenId(id);
+    } else if (event.kind === 'managed') {
+      this.applyManaged(event.record, seenId);
+      this.hasManagedRecords = true;
     } else throw Error('unknown archive event');
+  }
+
+  private applyManaged(record: ManagedRecord, seenId: (id: string, order?: number) => void): void {
+    if (record.action === 'prepare') {
+      const { intent } = record;
+      if (!intent.id || !intent.session || !intent.callId || !intent.assistant || !intent.self ||
+          !['pi', 'dsh'].includes(intent.host) || !Array.isArray(intent.changes) || !intent.changes.length ||
+          !Array.isArray(intent.summaries) || this.hosted.has(intent.id)) throw Error('invalid hosted preparation');
+      if (this.live && this.live.session !== intent.session) throw Error('hosted preparation for a different session');
+      for (const edit of intent.changes) seenId('', edit.order);
+      if (intent.receiptNode) seenId(intent.receiptNode);
+      this.hosted.set(intent.id, { intent, status: 'prepared' });
+    } else if (record.action === 'ready') {
+      const entry = this.hosted.get(record.id);
+      if (entry?.status !== 'prepared' || !record.ready.result || !this.facts.has(record.ready.selfFact))
+        throw Error(`invalid hosted readiness for ${record.id}`);
+      this.hosted.set(record.id, { ...entry, ready: record.ready, status: 'ready' });
+    } else if (record.action === 'stop') {
+      const entry = this.hosted.get(record.id);
+      if (!entry || (entry.status !== 'prepared' && entry.status !== 'ready'))
+        throw Error(`invalid hosted termination for ${record.id}`);
+      this.hosted.set(record.id, { ...entry, status: 'stopped', reason: record.reason });
+    } else if (record.action === 'offload') {
+      const { preview } = record;
+      if (!preview.key || !preview.ref || !Number.isSafeInteger(preview.savedTokens) || preview.savedTokens <= 0 || this.offloads.has(preview.key))
+        throw Error('invalid adopted offload preview');
+      this.offloads.set(preview.key, preview);
+    } else throw Error('unknown managed record');
+  }
+
+  recordManaged(record: ManagedRecord): void {
+    if (!this.hasManagedRecords && this.fileLength) {
+      const backup = join(this.directory, 'history.pre-terminal.jsonl');
+      try {
+        copyFileSync(this.historyFile, backup, constants.COPYFILE_EXCL);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+    this.stageEvent({ kind: 'managed', record });
+  }
+
+  hostedEntry(id: string): HostedEntry | undefined {
+    return this.hosted.get(id);
+  }
+
+  hostedEntries(): IterableIterator<HostedEntry> {
+    return this.hosted.values();
+  }
+
+  hasOffload(key: string): boolean {
+    return this.offloads.has(key);
+  }
+
+  adoptedOffloads(): IterableIterator<AdoptedPreview> {
+    return this.offloads.values();
+  }
+
+  fact(key: string): Node | undefined {
+    return this.facts.get(key);
   }
 
   private versionNodeIds(meta: Meta): Set<string> {
@@ -275,7 +371,7 @@ export class Storage {
     for (const id of meta.base) ids.add(id);
     for (const edit of meta.edits) {
       for (const source of edit.sources) ids.add(source);
-      if (edit.replacement) ids.add(edit.replacement);
+      for (const id of editOutputs(edit)) ids.add(id);
     }
     return ids;
   }
@@ -287,6 +383,24 @@ export class Storage {
     const payloadBuffer = Buffer.from(payload, 'utf8');
     const before = this.fileLength;
     const file = this.historyFile;
+    const uncertain = (cause: unknown) => {
+      this.poisoned = new Error(
+        `Penro Loop archive write state is uncertain at ${file}: ${errorText(cause)}. ` +
+        'Stop writing and copy this session directory for recovery.',
+        { cause },
+      );
+      return this.poisoned;
+    };
+    const sizeOfLog = () => {
+      try { return statSync(file).size; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && before === 0) return 0;
+        throw error;
+      }
+    };
+    let priorSize: number;
+    try { priorSize = sizeOfLog(); } catch (error) { throw uncertain(error); }
+    if (priorSize !== before) throw uncertain(Error('archive length changed before append'));
     let thrown: unknown;
     let size: number | undefined;
     try {
@@ -296,48 +410,31 @@ export class Storage {
     }
     let actual: Buffer | undefined;
     try {
-      size = existsSync(file) ? statSync(file).size : 0;
-      if (size >= before) {
+      size = sizeOfLog();
+      if (size > before) {
         const extra = size - before;
         actual = readRange(file, before, Math.min(extra, payloadBuffer.length + 1));
       }
     } catch {
       actual = undefined;
     }
-    if (actual && actual.length === payloadBuffer.length && actual.equals(payloadBuffer)) {
+    if (size === before + payloadBuffer.length && actual?.equals(payloadBuffer)) {
       this.fileLength = before + payloadBuffer.length;
       for (const event of events) this.apply(event, false);
       return;
     }
-    if (!thrown) thrown = new Error(`short archive write at ${file}`);
-    const exists = existsSync(file);
-    if ((!exists && before === 0) || (size !== undefined && size === before)) {
-      this.fileLength = before;
-      throw thrown;
+    thrown ??= new Error(`short archive write at ${file}`);
+    if (size === before) throw thrown;
+    if (!actual || size !== before + actual.length || actual.length >= payloadBuffer.length ||
+        !actual.equals(payloadBuffer.subarray(0, actual.length))) throw uncertain(thrown);
+    try {
+      if (sizeOfLog() !== size) throw Error('archive length changed before rollback');
+      truncateSync(file, before);
+      if (sizeOfLog() !== before) throw Error('rollback size mismatch');
+    } catch (error) {
+      throw uncertain(Error(`${errorText(thrown)}; rollback failed: ${errorText(error)}`));
     }
-    if (exists) {
-      try {
-        truncateSync(file, before);
-        if (existsSync(file) && statSync(file).size !== before) throw new Error('rollback size mismatch');
-        this.fileLength = before;
-        throw thrown;
-      } catch (rollbackError) {
-        if (rollbackError === thrown) throw thrown;
-        this.poisoned = new Error(
-          `Penro Loop archive write failed and rollback failed at ${file}. ` +
-            `Write error: ${errorText(thrown)}; rollback error: ${errorText(rollbackError)}. ` +
-            'Stop writing and copy this session directory for recovery.',
-          { cause: thrown },
-        );
-        throw this.poisoned;
-      }
-    }
-    this.poisoned = new Error(
-      `Penro Loop archive write state is uncertain at ${file}: ${errorText(thrown)}. ` +
-        'Stop writing and copy this session directory for recovery.',
-      { cause: thrown },
-    );
-    throw this.poisoned;
+    throw thrown;
   }
 
   private stageEvent(event: Event): void {
@@ -370,13 +467,13 @@ export class Storage {
     }
   }
 
-  private remember(node: Node): string {
+  private remember(node: Node, stagedBy?: string): string {
     const { commit, ...withoutCommit } = node;
     const encoded = JSON.stringify(withoutCommit);
     const key = createHash('sha256').update(encoded).digest('hex');
     if (!this.facts.has(key) && !(this.staged && this.stagedFacts.has(key))) {
       if (this.staged) this.stagedFacts.add(key);
-      this.stageEvent({ kind: 'fact', key, node: JSON.parse(encoded) });
+      this.stageEvent({ kind: 'fact', key, node: JSON.parse(encoded), ...(stagedBy ? { stagedBy } : {}) });
     }
     return key;
   }
@@ -527,17 +624,18 @@ export class Storage {
     return `v${String(this.lastVersion + 1).padStart(6, '0')}`;
   }
 
-  commit(candidate: State, _summaries: Node[], options: { adopt?: boolean } = {}): string {
+  commit(candidate: State, _summaries: Node[], options: { adopt?: boolean; managed?: ManagedAdoption } = {}): string {
     const id = this.nextVersionId();
+    const stagedBy = options.managed?.action === 'commit' ? options.managed.id : undefined;
     this.transact(() => {
       const refs: Record<string, string> = {};
-      for (const [nodeId, node] of Object.entries(candidate.nodes)) refs[nodeId] = this.remember(node);
+      for (const [nodeId, node] of Object.entries(candidate.nodes)) refs[nodeId] = this.remember(node, stagedBy);
       const { nodes, commit, ...meta } = candidate;
       this.stageEvent({
         kind: 'version',
-        value: { id, parent: this.active, meta: structuredClone(meta), refs },
+        value: { id, parent: this.active, meta: structuredClone(meta), refs, ...(stagedBy ? { stagedBy } : {}) },
       });
-      if (options.adopt) this.stageEvent({ kind: 'adopt', version: id });
+      if (options.adopt) this.stageEvent({ kind: 'adopt', version: id, ...(options.managed ? { managed: options.managed } : {}) });
     });
     this.tryPublishCache(candidate.session);
     return id;
@@ -546,6 +644,7 @@ export class Storage {
   activate(commit: string): void {
     const value = this.saved.get(commit);
     if (!value) throw new Error(`Unknown saved version: ${commit}`);
+    if (value.stagedBy) throw Error('Use the host terminal record to adopt a managed version.');
     this.transact(() => {
       this.stageEvent({ kind: 'adopt', version: commit });
     });
@@ -677,7 +776,8 @@ export class Storage {
       return versions.find((version) => {
         const saved = this.saved.get(version)!;
         const key = saved.refs[id];
-        return Boolean(key && this.facts.get(key)?.text !== undefined && this.versionViewIds(saved).includes(id));
+        const node = key ? this.facts.get(key) : undefined;
+        return Boolean(node && (node.text !== undefined || node.receiptFrom) && this.versionViewIds(saved).includes(id));
       });
     let prior: string | undefined;
     let exact: string | undefined;
@@ -755,7 +855,7 @@ export class Storage {
     state.base.forEach(include);
     for (const edit of state.edits) {
       edit.sources.forEach(include);
-      if (edit.replacement) include(edit.replacement);
+      editOutputs(edit).forEach(include);
     }
     return state;
   }

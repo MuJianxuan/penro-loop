@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { createPiExtension } from '../integrations/pi.ts';
 import { createDshPlugin } from '../integrations/dsh.ts';
 import { tool } from '../src/tool.ts';
@@ -52,12 +53,20 @@ test('Scenario 2 · Pi offline replay: 400K window + reserveTokens=36768 + mixed
   let registeredTool: any;
   let core!: PenroLoopType;
 
+  const file = o.workspace + '/session.jsonl';
+  writeFileSync(file, '');
+  const getBranch = () => messages.map((message, i) => ({ id: `entry${i}`, type: 'message', message }));
   const ctx = {
     cwd: o.workspace,
     model: { provider: 'deepseek', id: 'deepseek-chat', contextWindow: 400000 },
     sessionManager: {
       getSessionId: () => o.session,
-      buildSessionProjection: () => ({ messages }),
+      getSessionFile: () => file,
+      getEntry: (id: string) => getBranch().find((entry) => entry.id === id),
+      getBranch,
+      buildSessionProjection: () => ({ messages, entries: getBranch().map((sourceEntry) => ({
+        sourceEntry, messages: [sourceEntry.message],
+      })) }),
     },
   };
 
@@ -74,6 +83,8 @@ test('Scenario 2 · Pi offline replay: 400K window + reserveTokens=36768 + mixed
   });
 
   hooks.session_start({}, ctx);
+  hooks.agent_start({}, ctx);
+  hooks.turn_start({}, ctx);
 
   // Turn 1: heavy completed work pushing usage to 360K (< Pi's 363,232 native threshold, > Penro urgent line)
   messages.push(
@@ -81,7 +92,8 @@ test('Scenario 2 · Pi offline replay: 400K window + reserveTokens=36768 + mixed
     { role: 'assistant', content: 'Detailed intermediate dump: ' + 'record '.repeat(3500), usage: { input: 360000, output: 120 } },
     { role: 'user', content: 'Now summarize findings and move to phase 2.' },
   );
-  hooks.turn_end({ message: messages[1] }, ctx);
+  hooks.turn_end({ message: messages[1], messageEntryId: 'entry1', toolResultEntryIds: [], outcome: 'completed' }, ctx);
+  hooks.turn_start({}, ctx);
   const preCall = hooks.context({ messages }, ctx).messages;
   assert.match(
     preCall.at(-1).content,
@@ -110,7 +122,10 @@ test('Scenario 2 · Pi offline replay: 400K window + reserveTokens=36768 + mixed
     usage: { input: 360500, output: 80 },
   });
   const res = await registeredTool.execute('good_call', okArgs, null, null, ctx);
-  messages.push({ role: 'toolResult', toolCallId: 'good_call', content: res.content });
+  assert.equal(res.details.status, 'prepared');
+  messages.push({ role: 'toolResult', toolName: registeredTool.name, toolCallId: 'good_call', content: res.content, isError: false });
+  hooks.turn_end({ message: messages[3], messageEntryId: 'entry3', toolResultEntryIds: ['entry4'], outcome: 'completed' }, ctx);
+  hooks.turn_start({}, ctx);
   const after = hooks.context({ messages }, ctx).messages;
   assert.ok(after.some((m: any) => typeof m.content === 'string' && m.content.includes('Phase 1 done.')));
   assert.equal(core.status().local_compaction_count, 1);

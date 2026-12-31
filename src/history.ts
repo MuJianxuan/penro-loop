@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { currentIds, replayEdits, type HostReplay, type State } from './messages.ts';
+import { currentIds, editOutputs, replayEdits, type HostReplay, type State } from './messages.ts';
 import type { Storage } from './storage.ts';
 
 export interface HistoryPoint {
@@ -45,7 +45,7 @@ export function readPoint(
   }
   if (!state.nodes[id].complete) throw new Error('Select a completed message or complete tool group.');
 
-  if (!point.commit && state.nodes[id].messages) {
+  if (!point.commit && state.nodes[id].messages && !state.nodes[id].receiptFrom) {
     const { commit: _commit, ...withoutCommit } = state.nodes[id];
     const expectedKey = createHash('sha256').update(JSON.stringify(withoutCommit)).digest('hex');
     const prior = storage.historyPoint(id, expectedKey);
@@ -60,37 +60,56 @@ export function readPoint(
   const pointReplay: HostReplay | undefined = state.strict
     ? { strict: true, scope: state.scope }
     : undefined;
-  const visible = currentIds(state, pointReplay);
+  const { ids: visible, edits: applied } = replayEdits(state, pointReplay);
   const end = visible.indexOf(id);
-  if (end < 0) throw new Error('The selected message is not visible at this version.');
-  const prefix = visible.slice(0, end + 1);
-  // Trace the prefix back through edits. Appended corrections have no raw
-  // position of their own and must follow their anchor only when selected.
+  const rawEnd = state.base.indexOf(id);
+  if (end < 0 && (!pointReplay?.strict || rawEnd < 0))
+    throw new Error('The selected message is not visible at this version.');
+  const prefix = end < 0 ? undefined : visible.slice(0, end + 1);
   const needed = new Set(prefix);
-  for (const edit of state.edits.toReversed()) {
-    if (edit.replacement && needed.has(edit.replacement))
+  for (const edit of applied.toReversed()) {
+    if (editOutputs(edit).some((output) => needed.has(output)))
       for (const source of edit.sources) needed.add(source);
   }
-  const last = state.base.findLastIndex((source) => needed.has(source));
-  const keptBase = state.base.slice(0, last + 1);
-  const removedBase = new Set(state.base.slice(last + 1));
-  state.base = keptBase;
-  const produced = new Set(keptBase);
-  state.edits = state.edits.filter((edit) => {
-    if (edit.insertAfter) {
-      if (!edit.replacement || !needed.has(edit.replacement)) return false;
-      produced.add(edit.replacement);
-      return true;
+  const last = prefix ? state.base.findLastIndex((source) => needed.has(source)) : rawEnd;
+  state.base = state.base.slice(0, last + 1);
+  const produced = new Set(state.base);
+  const batches = new Map<string, State['edits']>();
+  if (pointReplay?.strict) for (const edit of applied) {
+    if (edit.batch === undefined) continue;
+    const members = batches.get(edit.batch);
+    if (members) members.push(edit);
+    else batches.set(edit.batch, [edit]);
+  }
+  const keptBatches = new Map<string, boolean>();
+  const withinCut = (edit: State['edits'][number]) => {
+    if (edit.insertAfter && prefix && (!edit.replacement || !needed.has(edit.replacement))) return false;
+    const receiptAt = prefix && edit.receiptNode ? visible.indexOf(edit.receiptNode) : -1;
+    return (receiptAt < 0 || receiptAt <= end) && edit.sources.every((source) => produced.has(source));
+  };
+  state.edits = applied.filter((edit) => {
+    const members = edit.batch === undefined ? undefined : batches.get(edit.batch);
+    if (members) {
+      const batch = edit.batch!;
+      const prior = keptBatches.get(batch);
+      if (prior !== undefined) return prior;
+      const keep = members.every(withinCut);
+      keptBatches.set(batch, keep);
+      if (keep) members.forEach((member) => editOutputs(member).forEach((output) => produced.add(output)));
+      return keep;
     }
-    if (edit.sources.some((source) => removedBase.has(source))) return false;
-    if (edit.sources.length && !edit.sources.every((source) => produced.has(source))) return false;
-    if (edit.replacement) produced.add(edit.replacement);
+    if (!withinCut(edit)) return false;
+    editOutputs(edit).forEach((output) => produced.add(output));
     return true;
   });
   const selected = retainedState(state, pointReplay);
-  const selectedIds = currentIds(selected, pointReplay);
-  if (selectedIds.length !== prefix.length || selectedIds.some((node, i) => node !== prefix[i]))
-    throw Error('Cannot isolate the selected historical prefix.');
+  if (prefix) {
+    const selectedIds = currentIds(selected, pointReplay);
+    const keptOrders = new Set(selected.edits.map((edit) => edit.order));
+    const omittedBatch = [...batches.values()].some((members) => members.some((edit) => !keptOrders.has(edit.order)));
+    if (!omittedBatch && (selectedIds.length !== prefix.length || selectedIds.some((node, i) => node !== prefix[i])))
+      throw Error('Cannot isolate the selected historical prefix.');
+  }
   return selected;
 }
 
@@ -107,7 +126,7 @@ export function retainedState(state: State, host?: HostReplay): State {
   state.base.forEach(include);
   edits.forEach((edit) => {
     edit.sources.forEach(include);
-    if (edit.replacement) include(edit.replacement);
+    editOutputs(edit).forEach(include);
   });
   const nodes = Object.fromEntries([...keep].map((id) => [id, state.nodes[id]]));
   const calls = new Set(

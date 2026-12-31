@@ -2,6 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, openSync, closeSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { HostedIntent } from '../src/managed.ts';
+import type { ToolPreview } from '../src/offload.ts';
 import { defaults, footer, loadPreferences, settings, starline } from './pi-settings.ts';
 import {
   PenroLoop,
@@ -133,6 +136,54 @@ interface Snapshot {
   entries?: SnapshotEntry[];
   scope?: { branch: string[]; boundary?: string };
   pathVerified?: boolean;
+  hostProjection?: boolean;
+}
+interface PiReplacement {
+  intent: HostedIntent;
+  file: string;
+  assistant: string;
+  turn: number;
+  signal?: AbortSignal;
+  result?: string;
+  failure?: string;
+}
+interface PiPreview {
+  saved: ToolPreview;
+  content: Host[];
+  structuredContent?: unknown;
+  toolName: string;
+  signal?: AbortSignal;
+  executed?: { result: Host; isError: boolean } | null;
+}
+interface PiRun {
+  turn: number;
+  requestTurn?: number;
+  sampledTurn?: number;
+  turns: Set<string>;
+  drafts: Map<string, PiPreview>;
+  previews: { assistant: string; result: string; call: string; preview: PiPreview }[];
+  replacement?: PiReplacement;
+}
+function storedMessage(ctx: Host, id: unknown): AgentMessage | undefined {
+  if (typeof id !== 'string') return undefined;
+  const entry = ctx.sessionManager?.getEntry?.(id);
+  return entry?.type === 'message' && entry.id === id ? entry.message : undefined;
+}
+function matchesReplacement(message: AgentMessage | undefined, trial: PiReplacement) {
+  if (message?.role !== 'toolResult' || message.toolCallId !== trial.intent.callId ||
+      message.toolName !== 'penro_context' || message.isError !== false) return false;
+  return isDeepStrictEqual(message.content, [{ type: 'text', text: trial.intent.text }]);
+}
+function replaceCall(message: AgentMessage | undefined, callId: string, args?: Host) {
+  if (message?.role !== 'assistant') return false;
+  const calls = blocks(message).filter((block) => block.type === 'toolCall');
+  if (calls.length !== 1 || calls[0].id !== callId || calls[0].name !== 'penro_context') return false;
+  try {
+    const bound = typeof calls[0].arguments === 'string' ? JSON.parse(calls[0].arguments) : calls[0].arguments;
+    return bound?.action === 'replace' && (!args || isDeepStrictEqual(bound, args));
+  } catch {
+    return false;
+  }
 }
 interface FallbackState {
   nonce?: string;
@@ -228,7 +279,7 @@ function snapshot(ctx: Host): Snapshot | undefined {
           messages: Array.isArray(e.messages) ? e.messages : [],
         }))
       : undefined;
-  const builtContext = sm?.buildContextEntries?.();
+  const builtContext = projEntries ? undefined : sm?.buildContextEntries?.();
   let entries: SnapshotEntry[] | undefined = projEntries;
   let messages: AgentMessage[] | undefined;
   if (entries) messages = Array.isArray(proj?.messages) ? proj.messages : entries.flatMap((e) => e.messages);
@@ -272,6 +323,7 @@ function snapshot(ctx: Host): Snapshot | undefined {
       entries,
       scope: ids.length ? { branch: ids, boundary } : undefined,
       pathVerified: branchIds,
+      hostProjection: Boolean(projEntries),
     };
   }
   return { messages };
@@ -419,256 +471,93 @@ function previousSession(path: string) {
     closeSync(fd);
   }
 }
-function prepareHostRecords(
-  snap: Snapshot,
-  core: PenroLoop,
-  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
-) {
+function prepareHostRecords(snap: Snapshot, core: PenroLoop, options: { fallback?: FallbackState } = {}) {
   core.setHostContext({ strict: true, scope: snap.scope });
-  const override = Array.isArray(options.messages) ? options.messages : undefined;
-  const prefix: AgentMessage[] = [],
-    originals = new Map<string, AgentMessage>(),
-    records: Message[] = [];
-  let receipts = new Set<string>();
-  let includePrefix = true;
-  if (snap.entries) {
-    const sourceMessages = override ?? snap.messages;
-    const overrideSystemPrefix = override
-      ? (() => {
-          const list: AgentMessage[] = [];
-          for (const message of override) {
-            if (message.role !== 'system') break;
-            list.push(message);
-          }
-          return list;
-        })()
-      : undefined;
-    if (overrideSystemPrefix) prefix.push(...overrideSystemPrefix);
-    let same = !override || override === snap.messages;
-    let prefixBodyCount: number | undefined;
-    if (override && !same) {
-      let expected = snap.messages;
-      if (expected[0]?.role === 'system' && override[0]?.role !== 'system') {
-        const firstNonSystem = expected.findIndex((message) => message.role !== 'system');
-        expected = firstNonSystem < 0 ? [] : expected.slice(firstNonSystem);
-      }
-      same =
-        override.length === expected.length &&
-        override.every((message, index) => messageKey(message) === messageKey(expected[index]));
-      if (
-        !same &&
-        override[0]?.role !== 'system' &&
-        override.length < expected.length &&
-        override.every((message, index) => messageKey(message) === messageKey(expected[index]))
-      )
-        prefixBodyCount = override.length;
-    }
-    const buildSlots = (maxBody?: number) => {
-      const retained = new Set<string>();
-      for (const entry of snap.entries!)
-        entry.messages.forEach((_, index) => retained.add(entry.sourceEntry.id + ':' + index));
-      let seen = false;
-      let bodyCount = 0;
-      const slots: { id: string; original: AgentMessage }[] = [];
-      for (const entry of snap.entries!) {
-        const idBase = entry.sourceEntry.id;
-        for (let index = 0; index < entry.messages.length; index++) {
-          const original = entry.messages[index];
-          const id = idBase + ':' + index;
-          if (original.role === 'system') {
-            if (!seen && !overrideSystemPrefix) prefix.push(original);
-            continue;
-          }
-          seen = true;
-          if (maxBody !== undefined && bodyCount >= maxBody) continue;
-          bodyCount++;
-          slots.push({ id, original });
-          if (original.role === 'compactionSummary') {
-            const replacement = core.resolveHostReplacement(id, {
-              summary: original.summary,
-              retainedIds: retained,
-            });
-            originals.set(id, original);
-            const record = publicMessage(original, id);
-            if (replacement) record.replacement = replacement;
-            records.push(record);
-            continue;
-          }
-          let message = original;
-          let isReceipt = false;
-          if (original.role === 'toolResult' && receipts.has(original.toolCallId)) {
-            message = {
-              role: 'user',
-              content: receiptMessage(core.receipts[original.toolCallId]),
-              timestamp: original.timestamp,
-            };
-            isReceipt = true;
-          }
-          originals.set(id, message);
-          const record = publicMessage(message, id);
-          if (isReceipt) record.receipt = true;
-          records.push(record);
-        }
-      }
-      return slots;
-    };
-    if (same || prefixBodyCount !== undefined) {
-      receipts = validateReceipts(core, sourceMessages);
-      buildSlots(prefixBodyCount);
-      includePrefix = !override || override[0]?.role === 'system';
-      return { prefix, originals, records, receipts, includePrefix };
-    }
-    receipts = validateReceipts(core, override!);
-    const slots = buildSlots();
-    const ov = override!.filter((message) => message.role !== 'system');
-    const matched: (string | undefined)[] = new Array(ov.length).fill(undefined);
-    const n = ov.length,
-      m = slots.length;
-    const keyOf = (message: AgentMessage) =>
-      message.role === 'compactionSummary'
-        ? 'cs:' + String(message.summary ?? '')
-        : messageKey(message);
-    if (n && m) {
-      const ovKeys = ov.map(keyOf);
-      const slotKeys = slots.map((slot) => keyOf(slot.original));
-      if (n * m <= 4_000_000) {
-        const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-        for (let i = n - 1; i >= 0; i--) {
-          for (let j = m - 1; j >= 0; j--) {
-            dp[i][j] =
-              ovKeys[i] === slotKeys[j]
-                ? dp[i + 1][j + 1] + 1
-                : Math.max(dp[i + 1][j], dp[i][j + 1]);
-          }
-        }
-        let i = 0,
-          j = 0;
-        while (i < n && j < m) {
-          if (ovKeys[i] === slotKeys[j]) {
-            matched[i] = slots[j].id;
-            i++;
-            j++;
-          } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
-          else j++;
-        }
-      } else {
-        let j = 0;
-        for (let i = 0; i < n && j < m; i++) {
-          while (j < m && ovKeys[i] !== slotKeys[j]) j++;
-          if (j < m) {
-            matched[i] = slots[j].id;
-            j++;
-          }
-        }
-      }
-    }
-    includePrefix = override![0]?.role === 'system';
-    return {
-      prefix,
-      originals,
-      records,
-      receipts,
-      includePrefix,
-      overrideView: { messages: ov, matched },
-    };
-  }
-  const source = override ?? snap.messages;
-  let start = 0;
-  while (start < source.length && source[start]?.role === 'system') prefix.push(source[start++]);
-  const body = source.slice(start).filter((message) => message.role !== 'system');
-  receipts = validateReceipts(core, source);
-  const ids = fallbackIds(body, options.fallback ?? {});
-  const retained = new Set(ids);
-  for (let index = 0; index < body.length; index++) {
-    const original = body[index];
-    const id = ids[index];
-    if (original.role === 'compactionSummary') {
-      const replacement = core.resolveHostReplacement(id, {
-        summary: original.summary,
-        retainedIds: retained,
-      });
-      originals.set(id, original);
-      const record = publicMessage(original, id);
-      if (replacement) record.replacement = replacement;
-      records.push(record);
+  const prefix: AgentMessage[] = [], originals = new Map<string, AgentMessage>(), records: Message[] = [];
+  const receipts = validateReceipts(core, snap.messages);
+  const slots = snap.entries
+    ? snap.entries.flatMap((row) => row.messages.map((message, index) => ({ id: row.sourceEntry.id + ':' + index, message })))
+    : (() => {
+        for (const m of snap.messages) { if (m.role !== 'system') break; prefix.push(m); }
+        const body = snap.messages.filter((m) => m.role !== 'system');
+        const ids = fallbackIds(body, options.fallback ?? {});
+        return body.map((message, index) => ({ id: ids[index], message }));
+      })();
+  const retained = new Set(slots.map((slot) => slot.id));
+  for (const { id, message } of slots) {
+    if (message.role === 'system') {
+      if (!records.length) prefix.push(message);
       continue;
     }
-    let message = original;
-    let isReceipt = false;
-    if (original.role === 'toolResult' && receipts.has(original.toolCallId)) {
-      message = {
-        role: 'user',
-        content: receiptMessage(core.receipts[original.toolCallId]),
-        timestamp: original.timestamp,
-      };
-      isReceipt = true;
+    const receipt = message.role === 'toolResult' && receipts.has(message.toolCallId);
+    const original = !receipt ? message : {
+      role: 'user', content: receiptMessage(core.receipts[message.toolCallId]), timestamp: message.timestamp,
+    };
+    originals.set(id, original);
+    const record = publicMessage(original, id);
+    if (receipt) record.receipt = true;
+    if (message.role === 'compactionSummary') {
+      const replacement = core.resolveHostReplacement(id, { summary: message.summary, retainedIds: retained });
+      if (replacement) record.replacement = replacement;
     }
-    originals.set(id, message);
-    const record = publicMessage(message, id);
-    if (isReceipt) record.receipt = true;
     records.push(record);
   }
-  includePrefix = !override || override[0]?.role === 'system';
-  return { prefix, originals, records, receipts, includePrefix };
+  return { prefix, originals, records, receipts };
+}
+function matchesRequest(snap: Snapshot, messages: AgentMessage[]) {
+  const visible = messages.some((m) => m.role === 'system') ? snap.messages : snap.messages.filter((m) => m.role !== 'system');
+  return isDeepStrictEqual(visible, messages);
+}
+function isolateFailedLegacy(snap: Snapshot, core: PiSession) {
+  const receipts = core.receipts;
+  if (!Object.keys(receipts).length || !snap.pathVerified || !snap.entries) return false;
+  const calls = new Map<string, string | null>();
+  const results = new Map<string, boolean | null>();
+  for (const { sourceEntry } of snap.entries) {
+    const m = sourceEntry.type === 'message' && sourceEntry.message;
+    if (m?.role === 'assistant') {
+      const toolCalls = blocks(m).filter((b) => b.type === 'toolCall');
+      for (const call of toolCalls) {
+        if (!Object.hasOwn(receipts, call.id)) continue;
+        calls.set(call.id, calls.has(call.id) || toolCalls.length !== 1 || call.name !== 'penro_context'
+          ? null : sourceEntry.id + ':0');
+      }
+    } else if (m?.role === 'toolResult' && Object.hasOwn(receipts, m.toolCallId)) {
+      results.set(m.toolCallId, results.has(m.toolCallId) ? null : m.isError === true && m.toolName === 'penro_context');
+    }
+  }
+  let unsafe = false;
+  for (const [id, failed] of results) {
+    if (!failed) continue;
+    const assistant = calls.get(id);
+    try {
+      if (!assistant || !core.quarantineLegacy(id, assistant)) unsafe = true;
+    } catch {
+      unsafe = true;
+    }
+  }
+  return unsafe;
 }
 function exchangeDetailed(
   snap: Snapshot,
-  core: PenroLoop,
-  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
+  core: PiSession,
+  options: { request?: AgentMessage[]; aligned?: boolean; fallback?: FallbackState; afterSync?: (safe: boolean) => boolean } = {},
 ) {
+  const legacyConflict = isolateFailedLegacy(snap, core);
   const built = prepareHostRecords(snap, core, options);
-  const nodes = core.syncFromHost(built.records, { strict: true, scope: snap.scope }, built.receipts);
-  let rendered: AgentMessage[];
-  if ('overrideView' in built && built.overrideView) {
-    const summaryByMessage = new Map<string, (typeof nodes)[number]>();
-    const visibleRaw = new Set<string>();
-    for (const node of nodes) {
-      if (node.text !== undefined) {
-        for (const source of core.sources(node.id)) summaryByMessage.set(source.id, node);
-      } else {
-        for (const message of node.messages ?? []) visibleRaw.add(message.id);
-      }
-    }
-    const emitted = new Set<string>();
-    rendered = [];
-    built.overrideView.messages.forEach((message, index) => {
-      const slotId = built.overrideView.matched[index];
-      if (slotId === undefined) {
-        rendered.push(message);
-        return;
-      }
-      const summaryNode = summaryByMessage.get(slotId);
-      if (summaryNode) {
-        if (!emitted.has(summaryNode.id)) {
-          emitted.add(summaryNode.id);
-          rendered.push({ role: 'user', content: summaryMessage(summaryNode), timestamp: 0 });
-        }
-        return;
-      }
-      if (visibleRaw.has(slotId)) {
-        const original = built.originals.get(slotId);
-        if (original) rendered.push(original);
-      }
-    });
-  } else {
-    rendered = renderMessages(nodes, built.originals, (node) => ({
-      role: 'user',
-      content: summaryMessage(node),
-      timestamp: 0,
-    }));
-  }
-  return {
-    messages: built.includePrefix ? [...built.prefix, ...rendered] : rendered,
-    receipts: built.receipts,
-  };
-}
-function exchange(
-  snap: Snapshot,
-  core: PenroLoop,
-  _ctx: Host,
-  options: { messages?: AgentMessage[]; fallback?: FallbackState } = {},
-) {
-  return exchangeDetailed(snap, core, options).messages;
+  let nodes = core.syncFromHost(built.records, { strict: true, scope: snap.scope }, built.receipts);
+  const aligned = !legacyConflict && (options.aligned ?? true);
+  if (options.afterSync?.(aligned)) nodes = core.view();
+  if (options.request && !aligned) return { messages: options.request, receipts: built.receipts, aligned };
+  const projectedReceipts = new Set(built.receipts);
+  const rendered = renderMessages(nodes, built.originals, (node) => {
+    if (!node.receiptFrom) return { role: 'user', content: summaryMessage(node), timestamp: 0 };
+    const result = built.originals.get(node.receiptFrom);
+    if (result?.role === 'toolResult') projectedReceipts.add(result.toolCallId);
+    return { role: 'user', content: node.messages![0].content, timestamp: result?.timestamp ?? 0 };
+  });
+  const messages = !options.request || options.request[0]?.role === 'system' ? [...built.prefix, ...rendered] : rendered;
+  return { messages, receipts: projectedReceipts, aligned };
 }
 function notifyDegraded(ctx: Host, core: PenroLoop) {
   for (const warning of core.drainWarnings()) ctx.ui?.notify?.(warning, 'warning');
@@ -784,11 +673,13 @@ export function createPiExtension(options: PiOptions = {}) {
         }
       | undefined;
     const fallbackState: FallbackState = { nonce: randomUUID().slice(0, 12) };
-    const seenCompactions = new Set<string>();
-    let active: PenroLoop | undefined,
-      identity = '',
-      newTurn = false,
-      lastAssistant: string | undefined;
+    let nativeRetry: { core: PiSession; saved: NonNullable<Parameters<PiSession['nativeCompacted']>[0]> } | undefined;
+    let active: PiSession | undefined, identity = '', run: PiRun | undefined;
+    const pendingUsers = new Set<AgentMessage>();
+    let userStarted = false;
+    let sampled = new WeakSet<AgentMessage>();
+    let fallbackUser = false;
+    let lastFailure = '';
     let panel = false;
     let noticeKind: '' | 'notice' | 'urgent' = '';
     let action = '';
@@ -882,15 +773,22 @@ export function createPiExtension(options: PiOptions = {}) {
             });
           }
         }
+        if (active) endRun(active, 'Session changed before a confirmed successor request.');
         active = new PiSession({ ...options, session, directory, workspace, ...settings });
         identity = directory;
         noticeKind = '';
         action = '';
-        lastAssistant = undefined;
-        newTurn = false;
+        lastFailure = '';
+        sampled = new WeakSet();
         pendingCompaction = undefined;
+        nativeRetry = undefined;
         fallbackState.current = undefined;
         options.onCore?.(active);
+        for (const { intent, status, reason } of active.hostedEntries('pi')) {
+          if (status === 'prepared' || status === 'ready')
+            stop(active, intent.id, 'Interrupted before the host boundary was confirmed.');
+          else lastFailure = status === 'stopped' ? reason ?? '' : '';
+        }
       } else active.updateModel(settings);
       return active;
     }
@@ -898,7 +796,146 @@ export function createPiExtension(options: PiOptions = {}) {
       try {
         pi.on(name, fn);
       } catch (error) {
-        if (!['agent_settled', 'message_end', 'turn_end', 'model_select', 'session_shutdown', 'session_tree', 'session_compact_failed'].includes(name)) throw error;
+        if (!['agent_start', 'agent_settled', 'message_start', 'message_end', 'turn_start', 'turn_end', 'model_select', 'session_shutdown', 'session_tree', 'session_compact_failed'].includes(name)) throw error;
+      }
+    }
+    function stop(core: PiSession, id: string, reason: string) {
+      lastFailure = reason;
+      try { core.stopHosted(id, reason); } catch {}
+    }
+    function endRun(core: PiSession, reason: string) {
+      if (run?.replacement) stop(core, run.replacement.intent.id, run.replacement.failure ?? reason);
+      run = undefined;
+      pendingUsers.clear();
+      userStarted = false;
+      fallbackUser = false;
+    }
+    function takeUsers(snap: Snapshot) {
+      let delivered = 0;
+      if (snap.entries) {
+        if (pendingUsers.size) for (const row of snap.entries) {
+          if (row.sourceEntry.type === 'message' && row.messages[0]?.role === 'user' && pendingUsers.delete(row.sourceEntry.message))
+            delivered++;
+        }
+      } else {
+        if (pendingUsers.size) for (const message of snap.messages)
+          if (message.role === 'user' && pendingUsers.delete(message)) delivered++;
+        if (!delivered && fallbackUser) delivered = 1;
+      }
+      fallbackUser = false;
+      return delivered;
+    }
+    function sample(core: PiSession, message: AgentMessage | undefined) {
+      if (!message || message.role !== 'assistant' ||
+          (run ? run.sampledTurn === run.turn : sampled.has(message))) return;
+      if (observe(core, message)) {
+        sampled.add(message);
+        if (run) run.sampledTurn = run.turn;
+      }
+    }
+    function recordBoundary(event: Host, ctx: Host, core: PiSession) {
+      if (event.message?.role !== 'assistant') return;
+      const assistant = event.messageEntryId;
+      if (run && typeof assistant === 'string') {
+        if (run.turns.has(assistant)) return;
+        run.turns.add(assistant);
+      }
+      sample(core, storedMessage(ctx, assistant) ?? event.message);
+      if (!run || !run.drafts.size && !run.replacement) return;
+      const results = new Map<string, { id: string; message: AgentMessage } | null>();
+      const boundaryAssistant = storedMessage(ctx, assistant);
+      const calls = new Map<string, string | null>();
+      for (const block of boundaryAssistant?.role === 'assistant' ? blocks(boundaryAssistant) : []) {
+        if (block.type === 'toolCall') calls.set(block.id, calls.has(block.id) ? null : block.name);
+      }
+      const ids = Array.isArray(event.toolResultEntryIds) ? event.toolResultEntryIds : [];
+      for (const id of ids) {
+        const message = storedMessage(ctx, id);
+        if (message?.role !== 'toolResult' || !calls.get(message.toolCallId)) continue;
+        results.set(message.toolCallId, results.has(message.toolCallId) ? null : { id, message });
+      }
+      const trial = run.replacement;
+      if (trial && trial.turn === run.turn && !trial.result && !trial.failure) {
+        const found = results.get(trial.intent.callId);
+        if (event.outcome !== 'completed' || trial.signal?.aborted || ctx.signal?.aborted)
+          trial.failure = 'The originating tool turn was interrupted.';
+        else if (assistant !== trial.assistant || !replaceCall(boundaryAssistant, trial.intent.callId) || !found || ids.length !== 1)
+          trial.failure = 'The final tool result could not be matched to its call.';
+        else if (found.message.isError === true) trial.failure = 'The host recorded a tool error; the replacement was not applied.';
+        else if (matchesReplacement(found.message, trial)) trial.result = found.id;
+        else trial.failure = 'The host changed the prepared tool result.';
+      }
+      if (event.outcome === 'completed' && typeof assistant === 'string' && !ctx.signal?.aborted) {
+        for (const [call, preview] of run.drafts) {
+          const found = results.get(call);
+          if (found && calls.get(call) === preview.toolName)
+            run.previews.push({ assistant, result: found.id, call, preview });
+        }
+      }
+      run.drafts.clear();
+    }
+    function verifyPreviews(snap: Snapshot, ctx: Host, core: PiSession, safe: boolean) {
+      if (!run?.previews.length) return;
+      const proofs = run.previews.splice(0);
+      if (!safe || ctx.signal?.aborted || !snap.hostProjection || !snap.pathVerified) return;
+      const slots = new Map(snap.entries?.map((row, index) => [row.sourceEntry.id, { index, messages: row.messages }]));
+      const activeCalls = new Map<string, Map<string, string | null>>();
+      for (const { assistant, result, call, preview } of proofs) {
+        if (preview.signal?.aborted || !preview.executed || preview.executed.isError !== false ||
+            !isDeepStrictEqual(preview.executed.result.structuredContent, preview.structuredContent)) continue;
+        const source = slots.get(assistant), projected = slots.get(result);
+        if (source?.messages.length !== 1 || source.messages[0].role !== 'assistant' ||
+            projected?.messages.length !== 1 || projected.index <= source.index) continue;
+        let calls = activeCalls.get(assistant);
+        if (!calls) {
+          calls = new Map();
+          for (const block of blocks(source.messages[0])) {
+            if (block.type === 'toolCall') calls.set(block.id, calls.has(block.id) ? null : block.name);
+          }
+          activeCalls.set(assistant, calls);
+        }
+        if (calls.get(call) !== preview.toolName) continue;
+        const matches = (m?: AgentMessage) => m?.role === 'toolResult' && m.isError === false &&
+          m.toolName === preview.toolName && m.toolCallId === call && isDeepStrictEqual(m.content, preview.content) &&
+          (m.structuredContent === undefined || isDeepStrictEqual(m.structuredContent, preview.structuredContent));
+        if (!matches(projected.messages[0]) || !matches(storedMessage(ctx, result))) continue;
+        try {
+          if (core.acceptToolPreview('pi:' + assistant + ':' + result, preview.saved))
+            action = `Offloaded ${tokens(preview.saved.savedTokens)} tokens`;
+        } catch {
+          action = 'Offload preview saved; accounting unavailable';
+        }
+      }
+    }
+    function settleReplacement(snap: Snapshot, ctx: Host, core: PiSession, safe: boolean) {
+      const trial = run?.replacement;
+      if (!run || !trial || trial.turn >= run.turn) return false;
+      run.replacement = undefined;
+      const fail = (reason: string) => { stop(core, trial.intent.id, reason); return false; };
+      if (trial.failure) return fail(trial.failure);
+      if (trial.signal?.aborted || ctx.signal?.aborted) return fail('The successor request was cancelled.');
+      if (!safe || run.turn !== trial.turn + 1 || !snap.hostProjection || !snap.pathVerified || !snap.entries ||
+          ctx.sessionManager?.getSessionFile?.() !== trial.file)
+        return fail('The successor request did not match the host projection.');
+      if (!trial.result || !matchesReplacement(storedMessage(ctx, trial.result), trial))
+        return fail('The host did not confirm the final tool result.');
+      const at = snap.entries.findIndex((row) => row.sourceEntry.id === trial.assistant);
+      const atResult = snap.entries.findIndex((row) => row.sourceEntry.id === trial.result);
+      const assistant = snap.entries[at]?.messages;
+      const result = snap.entries[atResult]?.messages;
+      if (at < 0 || atResult <= at || assistant?.length !== 1 || result?.length !== 1 ||
+          !replaceCall(assistant[0], trial.intent.callId) || !isDeepStrictEqual(assistant[0], storedMessage(ctx, trial.assistant)) ||
+          !matchesReplacement(result[0], trial))
+        return fail('The final call or its result was changed or removed from the active context.');
+      try {
+        const prepared = core.previewHosted(trial.intent.id, trial.result + ':0', trial.result);
+        core.stageHosted(prepared);
+        const committed = core.commitHosted(prepared.id);
+        action = committed.receipt.replace(/\s+/g, ' ').slice(0, 40);
+        lastFailure = '';
+        return true;
+      } catch (error) {
+        return fail('Replacement was not committed: ' + (error instanceof Error ? error.message : String(error)));
       }
     }
     let unregister: (() => void) | undefined;
@@ -908,9 +945,10 @@ export function createPiExtension(options: PiOptions = {}) {
     };
     on('session_start', (event, ctx) => {
       const core = coreFor(ctx, event);
+      endRun(core, 'The session was opened before a confirmed successor request.');
       const snap = snapshot(ctx);
       if (snap) {
-        exchange(snap, core, ctx, { fallback: fallbackState });
+        exchangeDetailed(snap, core, { fallback: fallbackState });
         notifyDegraded(ctx, core);
       }
       refresh(ctx, core);
@@ -935,6 +973,7 @@ export function createPiExtension(options: PiOptions = {}) {
       }
     });
     on('session_shutdown', (_, ctx) => {
+      if (active) endRun(active, 'The session closed before a confirmed successor request.');
       disposeStarline();
       panel = false;
       ctx.ui?.setStatus?.('penro-loop', undefined);
@@ -942,7 +981,8 @@ export function createPiExtension(options: PiOptions = {}) {
     });
     on('before_agent_start', (event, ctx) => {
       const core = coreFor(ctx);
-      newTurn = true;
+      endRun(core, 'A new run began before a confirmed successor request.');
+      fallbackUser = event.messageType !== 'custom';
       const instructions =
         contextInstructions(core.archive) + (core.fidelityContract ? '\n' + core.fidelityContract : '');
       const options = event.systemPromptOptions;
@@ -950,83 +990,109 @@ export function createPiExtension(options: PiOptions = {}) {
         options.sections['penro-loop'] = instructions;
         return;
       }
-      return {
-        systemPrompt: withContextInstructions(event.systemPrompt, instructions),
-      };
+      return { systemPrompt: withContextInstructions(event.systemPrompt, instructions) };
+    });
+    on('agent_start', (_, ctx) => {
+      coreFor(ctx);
+      run ??= { turn: 0, turns: new Set(), drafts: new Map(), previews: [] };
+    });
+    on('turn_start', (_, ctx) => {
+      coreFor(ctx);
+      if (run) run.turn++;
     });
     on('context', (event, ctx) => {
       const core = coreFor(ctx);
-      const snap = snapshot(ctx) ?? { messages: [] };
-      const messages = exchange(snap, core, ctx, {
-        messages: Array.isArray(event.messages) ? event.messages : undefined,
-        fallback: fallbackState,
+      const request: AgentMessage[] | undefined = Array.isArray(event.messages) ? event.messages : undefined;
+      const snap = snapshot(ctx) ?? { messages: request ?? [] };
+      retryNative(snap, core);
+      const wasPending = Boolean(run?.replacement);
+      const view = exchangeDetailed(snap, core, {
+        request, aligned: !request || matchesRequest(snap, request), fallback: fallbackState,
+        afterSync(safe) {
+          verifyPreviews(snap, ctx, core, safe);
+          return settleReplacement(snap, ctx, core, Boolean(safe && request));
+        },
       });
+      if (run && request && !ctx.signal?.aborted) run.requestTurn = run.turn;
+      core.resetUserTurns(takeUsers(snap));
       notifyDegraded(ctx, core);
-      const transient = core.buildTransientNotice(newTurn);
-      newTurn = false;
+      if (!view.aligned || ctx.signal?.aborted) return { messages: request ?? snap.messages };
+      const transient = core.buildTransientNotice();
       noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
-      if (transient) messages.push({ role: 'user', content: transient, timestamp: 0 });
+      if (wasPending && !run?.replacement && lastFailure && !lastFailure.startsWith('The host recorded a tool error'))
+        view.messages.push({ role: 'user', content: 'Penro replacement not applied: ' + lastFailure, timestamp: 0 });
+      if (transient) view.messages.push({ role: 'user', content: transient, timestamp: 0 });
       refresh(ctx, core);
-      return { messages };
+      return { messages: view.messages };
     });
     on('session_tree', (_, ctx) => {
+      const core = coreFor(ctx);
+      endRun(core, 'The active branch changed before a confirmed successor request.');
       pendingCompaction = undefined;
+      nativeRetry = undefined;
       noticeKind = '';
       action = '';
-      lastAssistant = undefined;
-      newTurn = false;
-      const core = coreFor(ctx);
       const snap = snapshot(ctx);
       if (snap) {
-        exchange(snap, core, ctx, { fallback: fallbackState });
+        exchangeDetailed(snap, core, { fallback: fallbackState });
         notifyDegraded(ctx, core);
       }
       refresh(ctx, core);
     });
+    on('message_start', (e, ctx) => {
+      if (e.message?.role !== 'user') return;
+      coreFor(ctx);
+      pendingUsers.add(e.message);
+      userStarted = true;
+    });
     on('message_end', (e, ctx) => {
       const core = coreFor(ctx);
-      if (e.message?.role === 'assistant') {
-        observe(core, e.message);
-        lastAssistant = messageKey(e.message);
-      }
+      if (e.message?.role === 'user') {
+        if (!userStarted) pendingUsers.add(e.message);
+        userStarted = false;
+      } else sample(core, e.message);
       refresh(ctx, core);
     });
     on('turn_end', (e, ctx) => {
       const core = coreFor(ctx);
-      if (e.message && messageKey(e.message) !== lastAssistant) observe(core, e.message);
-      lastAssistant = undefined;
+      recordBoundary(e, ctx, core);
       noticeKind = '';
       refresh(ctx, core);
     });
     on('tool_result', (e, ctx) => {
-      if (e.parentToolCallId) return;
-      const parts = blocks(e),
-        text = parts
-          .filter((b) => b.type === 'text')
-          .map((b) => b.text)
-          .join('\n');
+      if (e.parentToolCallId || ctx.signal?.aborted || e.isError) return;
+      const parts = blocks(e);
+      const text = parts.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
       if (!text) return;
       const core = coreFor(ctx);
-      const saved = core.maybeOffloadToolOutput({
-        toolName: e.toolName,
-        path: e.input?.path,
-        command: e.input?.command,
-        isError: e.isError,
-        text,
-      });
+      let saved: ToolPreview | undefined;
+      try {
+        saved = core.prepareToolPreview({ toolName: e.toolName, path: e.input?.path,
+          command: e.input?.command, isError: e.isError, text });
+      } catch {
+        return;
+      }
       if (!saved) return;
-      action = `Offloaded ${tokens(saved.savedTokens)} tokens`;
-      refresh(ctx, core);
-      return {
-        content: [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')],
-      };
+      const content = [{ type: 'text', text: saved.preview }, ...parts.filter((b) => b.type !== 'text')];
+      if (run && typeof e.toolCallId === 'string') run.drafts.set(e.toolCallId, {
+        saved, content: structuredClone(content), structuredContent: structuredClone(e.structuredContent),
+        toolName: e.toolName, signal: ctx.signal,
+      });
+      return { content, ...(e.structuredContent !== undefined ? { structuredContent: e.structuredContent } : {}) };
+    });
+    on('tool_execution_end', (e) => {
+      const preview = run?.drafts.get(e.toolCallId);
+      if (preview && e.toolName === preview.toolName)
+        preview.executed = preview.executed !== undefined || !e.result ? null : { result: e.result, isError: e.isError };
     });
     on('session_before_compact', (e, ctx) => {
       pendingCompaction = undefined;
       const snap = snapshot(ctx);
       if (!snap?.messages.length) return;
       const core = coreFor(ctx);
-      const { messages, receipts } = exchangeDetailed(snap, core, { fallback: fallbackState });
+      const { messages, receipts, aligned } = exchangeDetailed(snap, core, { fallback: fallbackState });
+      verifyPreviews(snap, ctx, core, aligned);
+      if (snap.entries) core.resetUserTurns(takeUsers(snap));
       notifyDegraded(ctx, core);
       const window = ctx.model?.contextWindow ?? 128000;
       const kept = e.preparation?.firstKeptEntryId;
@@ -1058,7 +1124,7 @@ export function createPiExtension(options: PiOptions = {}) {
                 id: row.sourceEntry.id,
                 keys: row.messages
                   .filter((message) => message?.role !== 'system')
-                  .map((message) => messageKey(message)),
+                  .map((message) => JSON.stringify(message)),
               }))
               .filter((row) => row.keys.length > 0),
           };
@@ -1076,121 +1142,73 @@ export function createPiExtension(options: PiOptions = {}) {
     on('session_compact_failed', () => {
       pendingCompaction = undefined;
     });
+    function retryNative(snap: Snapshot, core: PiSession) {
+      const retry = nativeRetry;
+      if (!retry || retry.core !== core || snap.entries?.[0]?.sourceEntry.id !== retry.saved.checkpointId) return;
+      try {
+        core.nativeCompacted(retry.saved);
+        action = 'Native compaction';
+        nativeRetry = undefined;
+      } catch {
+        action = 'Native compaction recorded by host; archive settlement pending';
+      }
+    }
     on('session_compact', (event, ctx) => {
       const core = coreFor(ctx);
-      const saved = event.compactionEntry;
       const pending = pendingCompaction;
       pendingCompaction = undefined;
       const snap = snapshot(ctx);
-      const session = ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback;
-      let binding:
-        | {
-            key: string;
-            summary: string;
-            prefixIds: string[];
-            retainedIds: string[];
-            branch: string;
-            checkpointId: string;
-          }
-        | undefined;
-      if (saved?.id && typeof saved.summary === 'string' && saved.summary) {
-        if (seenCompactions.has(saved.id)) {
-          if (snap) {
-            exchange(snap, core, ctx, { fallback: fallbackState });
-            notifyDegraded(ctx, core);
-          }
-          refresh(ctx, core);
-          return;
-        }
-        seenCompactions.add(saved.id);
-        if (
-          pending &&
-          pending.core === core &&
-          pending.session === session &&
-          snap?.entries &&
-          snap.scope &&
-          saved.firstKeptEntryId === pending.kept
-        ) {
-          const pre = pending.preBranch;
-          const post = snap.scope.branch;
-          const branchOk =
-            !pending.pathVerified ||
-            (post.length === pre.length + 1 &&
-              pre.every((id, index) => post[index] === id) &&
-              post[pre.length] === saved.id);
-          const postTail = snap.entries
-            .slice(1)
-            .map((row) => ({
-              id: row.sourceEntry?.id,
-              keys: row.messages
-                .filter((message) => message?.role !== 'system')
-                .map((message) => messageKey(message)),
-            }))
-            .filter((row) => row.keys.length > 0);
-          const retainedOk =
-            postTail.length === pending.retainedEntries.length &&
-            postTail.every(
-              (row, rowIndex) =>
-                row.id === pending.retainedEntries[rowIndex].id &&
-                row.keys.length === pending.retainedEntries[rowIndex].keys.length &&
-                row.keys.every(
-                  (key, messageIndex) =>
-                    key === pending.retainedEntries[rowIndex].keys[messageIndex],
-                ),
-            );
-          const firstEntry = snap.entries[0];
-          let slots = 0;
-          let slotIndex = -1;
-          if (firstEntry?.sourceEntry?.id === saved.id) {
-            firstEntry.messages.forEach((message, index) => {
-              if (message?.role === 'compactionSummary' && message.summary === saved.summary) {
-                slots++;
-                slotIndex = index;
-              }
-            });
-          }
-          if (branchOk && retainedOk && firstEntry?.sourceEntry?.id === saved.id && slots === 1 && slotIndex >= 0) {
-            binding = {
-              key: saved.id + ':' + slotIndex,
-              summary: saved.summary,
-              prefixIds: pending.prefixIds,
-              retainedIds: pending.retainedIds,
-              branch: saved.id,
-              checkpointId: saved.id,
-            };
-          }
-        }
+      const row = snap?.entries?.[0];
+      const saved = row?.sourceEntry;
+      const hint = event.compactionEntry;
+      if (!snap || !row || !snap.pathVerified || !saved || saved.type !== 'compaction' ||
+          typeof saved.summary !== 'string' || saved.summary !== hint?.summary) {
+        noticeKind = '';
+        refresh(ctx, core);
+        return;
       }
-      if (binding) {
-        core.nativeCompacted(binding);
-      } else if (saved?.id && typeof saved.summary === 'string' && saved.summary) {
-        core.nativeCompacted({
-          key: saved.id + ':0',
-          summary: saved.summary,
-          prefixIds: [],
-          checkpointId: saved.id,
-        });
-      } else {
-        core.nativeCompacted();
+      const sameSession = pending?.core === core && pending.session ===
+        (ctx.sessionManager?.getSessionId?.() ?? ctx.sessionManager?.getHeader?.()?.id ?? fallback);
+      const pre = pending?.preBranch;
+      const post = snap.scope?.branch;
+      const appended = Boolean(sameSession && pending?.pathVerified && pre && post && post.length === pre.length + 1 &&
+        pre.every((id, index) => post[index] === id) && post.at(-1) === saved.id);
+      if (!appended && hint.id !== saved.id) return;
+      const matchingSlots = row.messages.flatMap((m, i) => m.role === 'compactionSummary' && m.summary === saved.summary ? [i] : []);
+      if (matchingSlots.length !== 1) return;
+      if (nativeRetry?.saved.checkpointId !== saved.id) {
+        const tail = snap.entries!.slice(1).map((entry) => ({
+          id: entry.sourceEntry.id,
+          keys: entry.messages.filter((m) => m.role !== 'system').map((m) => JSON.stringify(m)),
+        })).filter((entry) => entry.keys.length > 0);
+        const bind = appended && pending && saved.firstKeptEntryId === pending.kept &&
+          isDeepStrictEqual(tail, pending.retainedEntries);
+        nativeRetry = { core, saved: {
+          key: saved.id + ':' + matchingSlots[0], summary: saved.summary, checkpointId: saved.id,
+          prefixIds: bind ? pending.prefixIds : [],
+          ...(bind ? { retainedIds: pending.retainedIds, branch: saved.id } : {}),
+        } };
       }
-      if (snap) {
-        exchange(snap, core, ctx, { fallback: fallbackState });
-        notifyDegraded(ctx, core);
-      }
+      const before = core.status().native_compaction_count;
+      retryNative(snap, core);
+      if (!nativeRetry) exchangeDetailed(snap, core, { fallback: fallbackState });
+      notifyDegraded(ctx, core);
       noticeKind = '';
-      action = 'Native compaction';
-      ctx.ui?.notify?.(
-        `Penro Loop: host native compaction ran (#${core.status().native_compaction_count}); worth checking /penro status.`,
-        'info',
-      );
+      const count = core.status().native_compaction_count;
+      if (count > before)
+        ctx.ui?.notify?.(`Penro Loop: host native compaction ran (#${count}); worth checking /penro status.`, 'info');
       refresh(ctx, core);
     });
-    on('agent_settled', (_, ctx) => {
+    on('agent_settled', (event, ctx) => {
       const core = coreFor(ctx);
       const snap = snapshot(ctx);
       if (snap) {
-        exchange(snap, core, ctx, { fallback: fallbackState });
+        retryNative(snap, core);
+        const view = exchangeDetailed(snap, core, { fallback: fallbackState });
+        verifyPreviews(snap, ctx, core, view.aligned && event.aborted !== true);
+        if (snap.entries) core.resetUserTurns(takeUsers(snap));
       }
+      endRun(core, event.aborted ? 'The run was cancelled.' : 'No confirmed successor request was sent.');
       notifyDegraded(ctx, core);
       noticeKind = '';
       refresh(ctx, core);
@@ -1214,7 +1232,9 @@ export function createPiExtension(options: PiOptions = {}) {
         const core = coreFor(ctx);
         let message = 'Usage: /penro status | /penro settings | /penro panel on|off | /penro preset latest|paper-v1|experimental';
         const value = cmd.split(/\s+/)[1];
-        if (!cmd || cmd === 'status') message = 'Penro Loop ' + JSON.stringify(core.status());
+        if (!cmd || cmd === 'status') message = 'Penro Loop ' + JSON.stringify({ ...core.status(),
+          ...(lastFailure ? { lastReplacementFailure: lastFailure } : {}),
+        });
         else if (cmd === 'settings') return openSettings(ctx, core);
         else if (/^(panel|widget)\s+(on|off)$/.test(cmd)) {
           panel = value === 'on';
@@ -1238,36 +1258,30 @@ export function createPiExtension(options: PiOptions = {}) {
       promptSnippet: 'Find or condense complete context groups',
       parameters: tool.schema,
       executionMode: 'sequential',
-      async execute(callId: string, args: Host, _signal: unknown, _update: unknown, ctx: Host) {
+      async execute(callId: string, args: Host, signal: AbortSignal | undefined, _update: unknown, ctx: Host) {
         const actionName = validatePenroContextArgs(args);
         const core = coreFor(ctx);
         const snap = snapshot(ctx);
-        if (snap) {
-          exchange(snap, core, ctx, { fallback: fallbackState });
-          notifyDegraded(ctx, core);
-        }
+        const view = snap && exchangeDetailed(snap, core, { fallback: fallbackState });
+        notifyDegraded(ctx, core);
         if (actionName === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
           const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.'}`;
-          return {
-            content: [{ type: 'text', text }],
-            details: { status: 'context_lookup', self_id: self?.id },
-          };
+          return { content: [{ type: 'text', text }], details: { status: 'context_lookup', self_id: self?.id } };
         }
-        const result = core.replace(args.changes, callId);
-        notifyDegraded(ctx, core);
-        noticeKind = '';
-        const isCorrection = core.preset === 'experimental' && Object.hasOwn(args.changes[0], 'correction') && args.changes[0].correction;
-        action = isCorrection ? 'Correction' : result.receipt.replace(/\s+/g, ' ').slice(0, 40);
-        try {
-          refresh(ctx, core);
-        } catch {
-          notifyDegraded(ctx, core);
-        }
-        return {
-          content: [{ type: 'text', text: result.receipt }],
-          details: { status: 'replaced', commit: result.commit },
-        };
+        if (signal?.aborted || ctx.signal?.aborted) throw Error('Replacement was cancelled. Context unchanged.');
+        const file = ctx.sessionManager?.getSessionFile?.();
+        if (!run || run.turn < 1 || run.requestTurn !== run.turn || !view?.aligned || !snap?.hostProjection ||
+            !snap.pathVerified || typeof file !== 'string' || !file || !existsSync(file))
+          throw Error('This Pi session cannot verify a final tool result. Use a persisted session with turn boundaries; find is still available.');
+        if (run.replacement) throw Error('Another replacement is awaiting the host boundary. Context unchanged.');
+        const row = snap.entries?.findLast((entry) => entry.messages.length === 1 && replaceCall(entry.messages[0], callId, args));
+        const assistant = row?.sourceEntry?.id;
+        if (typeof assistant !== 'string' || !replaceCall(storedMessage(ctx, assistant), callId, args))
+          throw Error('Replacement must be the current top-level assistant call. Context unchanged.');
+        const intent = core.prepareHosted(args.changes, { host: 'pi', callId, assistant: assistant + ':0' });
+        run.replacement = { intent, file, assistant, turn: run.turn, signal: signal ?? ctx.signal };
+        return { content: [{ type: 'text', text: intent.text }], details: { status: 'prepared', id: intent.id } };
       },
     });
   };

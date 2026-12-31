@@ -16,6 +16,7 @@ import { searchCurrent } from './lookup.ts';
 import { replacementReceipt } from './prompts.ts';
 import { estimateNodeTokens, estimateTextTokens, estimators, type TokenEstimator } from './measure.ts';
 import { UnifiedExpectedValueEngine } from './engine.ts';
+import type { CompactionObservation } from './managed-records.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { offload, type ToolOutput } from './offload.ts';
 import type { State } from './messages.ts';
@@ -70,10 +71,20 @@ function modelSettings(options: HostOptions) {
   return { window, unified: { priceRates: rates, pricingCliffTokens, cacheWriteMultiplier } };
 }
 
+type ReplacePreparation = {
+  plan: PreparedRanges;
+  before: Node[];
+  newSummaryTokens: number[];
+  sizes: Map<string, number>;
+  changes: Replacement[];
+  correction: boolean;
+  callId?: string;
+};
+
 export class PenroLoop {
-  private readonly runtime: Runtime;
-  private readonly options: ContextOptions;
-  private readonly engine: UnifiedExpectedValueEngine;
+  protected readonly runtime: Runtime;
+  protected readonly options: ContextOptions;
+  protected readonly engine: UnifiedExpectedValueEngine;
   readonly archive: string;
   private billed = 0;
   private requests = 0;
@@ -81,20 +92,9 @@ export class PenroLoop {
   private cachedInputTotal = 0;
   private cachedHitTotal = 0;
   private lastCached: number | undefined;
-  private compactionSavedTokens = 0;
+  protected compactionSavedTokens = 0;
   private nativeSeen = new Set<string>();
-  private readonly pendingReplaces = new WeakMap<
-    object,
-    {
-      plan: PreparedRanges;
-      before: Node[];
-      newSummaryTokens: number[];
-      sizes: Map<string, number>;
-      changes: Replacement[];
-      correction: boolean;
-      callId?: string;
-    }
-  >();
+  private readonly pendingReplaces = new WeakMap<object, ReplacePreparation>();
   constructor(options: ContextOptions) {
     this.options = { ...options, preset: policySettings(options).preset };
     const settings = modelSettings(options);
@@ -127,7 +127,7 @@ export class PenroLoop {
     this.engine.updateModel(next.model, settings);
     Object.assign(this.options, change);
   }
-  private measured<T>(fn: () => T) {
+  protected measured<T>(fn: () => T) {
     return estimators.run(this.options.tokenEstimator, fn);
   }
   setHostContext(host?: HostReplay) {
@@ -154,7 +154,7 @@ export class PenroLoop {
   get receiptMeta() {
     return this.runtime.receiptMeta;
   }
-  private safeRefresh() {
+  protected safeRefresh() {
     this.measured(() => {
       try {
         refreshOrganization(this.runtime);
@@ -324,29 +324,49 @@ export class PenroLoop {
   find(queries: string[]) {
     return this.measured(() => searchCurrent(currentRows(this.runtime), queries, this.preset));
   }
+  protected resolveReplacement(changes: Replacement[], callId?: string): ReplacePreparation {
+    const before = this.view();
+    const newSummaryTokens: number[] = [];
+    const sizes = new Map<string, number>();
+    const plan = prepareRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
+      for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
+      if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
+    }, this.preset);
+    return { plan, before, newSummaryTokens, sizes, changes: structuredClone(changes), correction: plan.correction, callId };
+  }
+  protected compactionObservation(
+    { before, newSummaryTokens, sizes, correction }: ReplacePreparation, messages: Node[],
+  ): CompactionObservation | undefined {
+    if (correction) return;
+    const after = new Set(messages.map((n) => n.id));
+    const removed = before.filter((n) => n.complete && !after.has(n.id));
+    const removedSummaryCount = removed.filter((n) => n.text !== undefined).length;
+    const protectedIds = protectedRequestIds(before);
+    const latest = before.findLastIndex((n) => protectedIds.has(n.id));
+    const active = before.slice(latest + 1)
+      .some((n) => removed.includes(n) && n.messages?.some((m) => m.receipt !== true));
+    return {
+      kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
+      pool: removedSummaryCount === removed.length ? 'fold' : active ? 'active' : 'done',
+      newSummaryTokens,
+      removedSummaryCount,
+      removedSummaryTokens: removed.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
+      removedNodeCount: removed.length,
+      removedTokens: removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0),
+    };
+  }
+  protected recordCompaction(observation: NonNullable<CompactionObservation>) {
+    if (typeof observation !== 'number' && observation.kind !== 'native') {
+      this.compactionSavedTokens += Math.max(0, (observation.removedTokens ?? 0) -
+        observation.newSummaryTokens.reduce((sum, n) => sum + n, 0));
+    }
+    this.engine.compacted(observation);
+  }
   prepareReplace(changes: Replacement[], callId?: string) {
     return this.measured(() => {
-      const before = this.view();
-      const newSummaryTokens: number[] = [];
-      const sizes = new Map<string, number>();
-      const plan = prepareRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
-        for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
-        if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
-      }, this.preset);
-      const preview = {
-        messages: structuredClone(plan.prepared.messages),
-        commit: plan.prepared.commit,
-        changes: structuredClone(plan.prepared.changes),
-      };
-      this.pendingReplaces.set(preview, {
-        plan,
-        before,
-        newSummaryTokens,
-        sizes,
-        changes: structuredClone(changes),
-        correction: plan.correction,
-        callId,
-      });
+      const prepared = this.resolveReplacement(changes, callId);
+      const preview = structuredClone(prepared.plan.prepared);
+      this.pendingReplaces.set(preview, prepared);
       return preview;
     });
   }
@@ -355,39 +375,16 @@ export class PenroLoop {
       const pending = this.pendingReplaces.get(prepared);
       if (!pending) throw new Error('Prepared replacement is stale: unknown or already committed.');
       this.pendingReplaces.delete(prepared);
-      const { plan, before, newSummaryTokens, sizes, changes, correction, callId } = pending;
+      const { plan, changes, correction, callId } = pending;
       const result = commitRanges(this.runtime, plan);
-      if (correction) {
-        this.safeRefresh();
-        return {
-          ...result,
-          receipt: callId ? this.receipts[callId] : 'Appended correction to ' + changes[0].start_id,
-        };
-      }
-      const after = new Set(result.messages.map((n) => n.id));
-      const removed = before.filter((n) => n.complete && !after.has(n.id));
-      const removedSummaryCount = removed.filter((n) => n.text !== undefined).length;
-      const protectedIds = protectedRequestIds(before);
-      const latest = before.findLastIndex((n) => protectedIds.has(n.id));
-      const active = before
-        .slice(latest + 1)
-        .some((n) => removed.includes(n) && n.messages?.some((m) => m.receipt !== true));
-
-      const removedTokens = removed.reduce((sum, n) => sum + sizes.get(n.id)!, 0);
-      const summaryTokens = newSummaryTokens.reduce((sum, n) => sum + n, 0);
-      this.compactionSavedTokens += Math.max(0, removedTokens - summaryTokens);
-
-      this.engine.compacted({
-        kind: !newSummaryTokens.length ? 'delete' : removedSummaryCount ? 'fold' : 'append',
-        pool: removedSummaryCount === removed.length ? 'fold' : active ? 'active' : 'done',
-        newSummaryTokens,
-        removedSummaryCount,
-        removedSummaryTokens: removed.reduce((sum, n) => sum + (n.text === undefined ? 0 : sizes.get(n.id)!), 0),
-        removedNodeCount: removed.length,
-        removedTokens,
-      });
+      const observation = this.compactionObservation(pending, result.messages);
+      if (observation) this.recordCompaction(observation);
       this.safeRefresh();
-      return { ...result, receipt: callId ? this.receipts[callId] : replacementReceipt(result.changes) };
+      return {
+        ...result,
+        receipt: callId ? this.receipts[callId] : correction
+          ? 'Appended correction to ' + changes[0].start_id : replacementReceipt(result.changes),
+      };
     });
   }
   /** Submit all disjoint edits together. A hosted call must be the sole pending final call. */
@@ -441,14 +438,14 @@ export class PenroLoop {
     checkpointId?: string;
   }) {
     const dedupeKey = saved?.checkpointId ?? saved?.key;
-    if (dedupeKey) {
-      if (this.nativeSeen.has(dedupeKey) || this.runtime.hasNativeKey(dedupeKey)) return;
-      this.nativeSeen.add(dedupeKey);
-    }
+    if (dedupeKey && (this.nativeSeen.has(dedupeKey) || this.runtime.hasNativeKey(dedupeKey))) return;
     if (saved && saved.prefixIds.length && !this.runtime.replacementFor(saved.key)) {
       this.runtime.adoptNative(saved);
     }
-    if (dedupeKey) this.runtime.recordNativeKey(dedupeKey);
+    if (dedupeKey) {
+      this.runtime.recordNativeKey(dedupeKey);
+      this.nativeSeen.add(dedupeKey);
+    }
     this.engine.compacted({
       kind: 'native',
       newSummaryTokens: [],
@@ -542,7 +539,7 @@ export function renderMessages<T>(
     selected = new Map();
   }
   for (const node of nodes) {
-    if (!node.messages) {
+    if (!node.messages || node.receiptFrom) {
       flush();
       output.push(summary(node));
     } else
