@@ -242,8 +242,13 @@ export function readTargets(tool: string, raw: string, root?: string) {
   if (tool === 'penro_context') return args.action === 'read' ? ['history.txt'] : [];
   if (nonReadTools.has(tool)) return [];
 
-  const normRoot = root ? posix.normalize(toPosix(root)).replace(/\/$/, '') : undefined;
+  const rawRoot = root ? toPosix(root) : undefined;
+  const normRoot = rawRoot ? posix.normalize(rawRoot).replace(/\/$/, '') : undefined;
   const ownSession = normRoot ? posix.basename(normRoot) : undefined;
+  const winRoot = Boolean(
+    normRoot && (/^[A-Za-z]:\//.test(normRoot) || normRoot.startsWith('//') || rawRoot?.startsWith('//')),
+  );
+  const normRootLower = normRoot?.toLowerCase();
   const targets: string[] = [];
 
   const matchFull = (candidate: string): string | undefined => {
@@ -251,16 +256,16 @@ export function readTargets(tool: string, raw: string, root?: string) {
     if (!cleaned) return undefined;
     let token = toPosix(cleaned);
     token = token.replace(/^file:\/\//i, '');
-    if (
-      !token.includes('.penro/') &&
-      !token.includes('tool-out/') &&
-      (!normRoot || !token.includes(normRoot))
-    )
-      return undefined;
+    const hasRoot = normRoot
+      ? winRoot
+        ? token.toLowerCase().includes(normRootLower!)
+        : token.includes(normRoot)
+      : false;
+    if (!token.includes('.penro/') && !token.includes('tool-out/') && !hasRoot) return undefined;
     let full = posix.normalize(token).replace(/\/$/, '');
     if (!full) return undefined;
-    const rewritten = normRoot && full.startsWith(normRoot + '/');
-    if (rewritten) full = '.penro/' + full.slice(normRoot.length + 1);
+    const rewritten = normRoot && (winRoot ? full.toLowerCase().startsWith(normRootLower! + '/') : full.startsWith(normRoot + '/'));
+    if (rewritten) full = '.penro/' + full.slice(normRoot!.length + 1);
     if (normRoot) {
       if (full.startsWith('.penro/')) {
         const rest = full.slice('.penro/'.length);
@@ -268,6 +273,8 @@ export function readTargets(tool: string, raw: string, root?: string) {
         const short = first === 'history.txt' || first === 'catalog' || first === 'tool-out';
         if (!short && first !== ownSession) return undefined;
       } else if (full.startsWith('/') || /^[A-Za-z]:\//.test(full) || full.startsWith('//')) {
+        const alias = full.match(/(?:^|\/)\.penro\/(history\.txt|catalog(?:\/.*)?)$/);
+        if (alias) return alias[1];
         if (token.includes('/.penro/') || token.includes('/tool-out/')) return undefined;
       } else if (!full.startsWith('tool-out/')) {
         return undefined;
@@ -289,6 +296,9 @@ export function readTargets(tool: string, raw: string, root?: string) {
     return undefined;
   };
 
+  const hasRootMatch = (value: string) =>
+    normRoot ? (winRoot ? value.toLowerCase().includes(normRootLower!) : value.includes(normRoot)) : false;
+
   const looksLikeSinglePath = (value: string) => {
     const text = value.trim();
     if (!text) return false;
@@ -305,7 +315,7 @@ export function readTargets(tool: string, raw: string, root?: string) {
       return true;
     return (
       !/[()'"`;{}\s]/.test(text) &&
-      (text.includes('.penro/') || text.includes('tool-out/') || Boolean(normRoot && text.includes(normRoot)))
+      (text.includes('.penro/') || text.includes('tool-out/') || Boolean(normRoot && hasRootMatch(text)))
     );
   };
 

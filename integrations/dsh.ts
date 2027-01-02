@@ -15,7 +15,9 @@ import type { Preset } from '../src/presets.ts';
 import type { LegacyReceiptBatch } from '../src/runtime.ts';
 import { summaryMessage, receiptMessage, contextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
+import type { Replacement } from '../src/archive.ts';
+import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
 import { textBlocks } from '../src/content.ts';
 import { ManagedPenroLoop, type HostedEntry, type HostedIntent, type HostedPreview } from '../src/managed.ts';
 import type { ToolPreview } from '../src/offload.ts';
@@ -104,7 +106,7 @@ interface SessionState {
   window: number;
   usableWindow?: number;
   model?: string;
-  noticeKind: '' | 'notice' | 'urgent';
+  noticeKind: NoticeKind;
   lastAction: string;
   diagnostic?: string;
   newDiagnostic?: string;
@@ -193,10 +195,6 @@ function isPenroNotice(message: Host): boolean {
 
 function isPenroDeleted(message: Host): boolean {
   return message?.source?.kind === PLUGIN_SOURCE_KIND && message?.source?.isDeleted === true;
-}
-
-function isUrgentNoticeText(text: string): boolean {
-  return /\bContext space is low\b|\burgent\b/i.test(text);
 }
 
 const PROTECTED_HOST_SOURCE_KINDS = new Set([
@@ -1416,7 +1414,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
       const issue = state.newDiagnostic;
       const transient = issue ?? (state.pending?.next ? undefined : state.core.buildTransientNotice());
       if (!transient) { state.noticeKind = ''; return decision; }
-      const kind = isUrgentNoticeText(transient) ? 'urgent' : 'notice';
+      const kind = classifyNoticeKind(transient);
       const escalated = kind === 'urgent' && state.noticeKind !== 'urgent';
       state.noticeKind = kind;
       if (!issue && state.lastNoticeSeq !== undefined && session.surface?.nodes?.at(-1) === state.lastNoticeSeq && !escalated) return decision;
@@ -1498,8 +1496,8 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         },
       },
       async execute(args: unknown, exec: Host) {
-        const actionName = validatePenroContextArgs(args);
-        const input = args as Host;
+        const parsed = parsePenroContextArgs(args);
+        const actionName = parsed.action;
         const session = exec?.agent?.session;
         if (!session) throw Error('penro_context requires an active DSH session');
         const state = stateFor(session, exec.agent);
@@ -1510,7 +1508,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         const writer = execution(state, exec, 'penro_context', actionName !== 'find');
         if (actionName === 'find') {
           const self = writer && before.find((n) => n.messages?.some((m) => m.id === writer.position.assistantId));
-          const hits = formatHits(state.core.find(input.queries)) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.';
+          const hits = formatHits(state.core.find(parsed.queries as string[])) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.';
           const text = 'self_id: ' + (self?.id ?? 'unavailable') + '\n' +
             (state.diagnostic ? 'DSH settlement diagnostic: ' + state.diagnostic + '\n' : '') + hits;
           return { status: 'context_lookup', text, ...(self?.id ? { self_id: self.id } : {}) };
@@ -1520,7 +1518,7 @@ export function createDshPlugin(defaults: DshOptions = {}) {
         if (!state.hydrated || !capabilities(state)) throw Error('Penro replacement requires a DSH session with verified persistence and atomic batch support.');
         if (!writer || exec.definition?.host !== 'independent' || exec.host !== undefined || state.pending)
           throw Error('Penro replacement requires its own independent, single top-level DSH call and an unoccupied settlement slot.');
-        const intent = state.core.prepareHosted(input.changes, {
+        const intent = state.core.prepareHosted(parsed.changes as Replacement[], {
           host: 'dsh', callId: writer.position.callId, assistant: writer.position.assistantId, position: writer.position,
         });
         state.pending = { intent, writer, agent: exec.agent, signal: exec.signal };

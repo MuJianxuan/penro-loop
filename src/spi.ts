@@ -19,6 +19,7 @@ import { UnifiedExpectedValueEngine } from './engine.ts';
 import type { CompactionObservation } from './managed-records.ts';
 import { resolvePriceRates, resolvePricingCliff, type ModelCost, type PriceRates } from './policy-types.ts';
 import { offload, type ToolOutput } from './offload.ts';
+import { snapshotChangeInputs } from './tool.ts';
 import type { State } from './messages.ts';
 export type { ContentBlock, HostReplay, Message, MessageContent, Node, Replacement, ToolOutput, HistoryPoint, TokenEstimator };
 
@@ -325,14 +326,15 @@ export class PenroLoop {
     return this.measured(() => searchCurrent(currentRows(this.runtime), queries, this.preset));
   }
   protected resolveReplacement(changes: Replacement[], callId?: string): ReplacePreparation {
+    const snapshot = snapshotChangeInputs(changes) as Replacement[];
     const before = this.view();
     const newSummaryTokens: number[] = [];
     const sizes = new Map<string, number>();
-    const plan = prepareRanges(this.runtime, this.archive, changes, callId, (chosen, text) => {
+    const plan = prepareRanges(this.runtime, this.archive, snapshot, callId, (chosen, text) => {
       for (const node of chosen) sizes.set(node.id, Math.max(1, estimateNodeTokens(node)));
       if (text !== null) newSummaryTokens.push(estimateTextTokens(text.trim()));
     }, this.preset);
-    return { plan, before, newSummaryTokens, sizes, changes: structuredClone(changes), correction: plan.correction, callId };
+    return { plan, before, newSummaryTokens, sizes, changes: structuredClone(snapshot), correction: plan.correction, callId };
   }
   protected compactionObservation(
     { before, newSummaryTokens, sizes, correction }: ReplacePreparation, messages: Node[],

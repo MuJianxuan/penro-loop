@@ -18,7 +18,9 @@ import {
 import { summaryMessage, receiptMessage, withContextInstructions, contextInstructions } from '../src/prompts.ts';
 import { formatHits } from '../src/lookup.ts';
 import { PiSession } from './pi-session.ts';
-import { tool, validatePenroContextArgs } from '../src/tool.ts';
+import { parsePenroContextArgs, tool } from '../src/tool.ts';
+import type { Replacement } from '../src/archive.ts';
+import { classifyNoticeKind, type NoticeKind } from '../src/context-map.ts';
 import { estimateTextTokens } from '../src/measure.ts';
 
 // Only the host-owned event boundary is dynamic. No SDK resolution at load time.
@@ -681,7 +683,7 @@ export function createPiExtension(options: PiOptions = {}) {
     let fallbackUser = false;
     let lastFailure = '';
     let panel = false;
-    let noticeKind: '' | 'notice' | 'urgent' = '';
+    let noticeKind: NoticeKind = '';
     let action = '';
     function refresh(ctx: Host, core: PenroLoop, window = ctx.model?.contextWindow ?? 128000) {
       const ui = ctx.ui;
@@ -1018,7 +1020,7 @@ export function createPiExtension(options: PiOptions = {}) {
       notifyDegraded(ctx, core);
       if (!view.aligned || ctx.signal?.aborted) return { messages: request ?? snap.messages };
       const transient = core.buildTransientNotice();
-      noticeKind = !transient ? '' : /\burgent\b/i.test(transient) ? 'urgent' : 'notice';
+      noticeKind = classifyNoticeKind(transient);
       if (wasPending && !run?.replacement && lastFailure && !lastFailure.startsWith('The host recorded a tool error'))
         view.messages.push({ role: 'user', content: 'Penro replacement not applied: ' + lastFailure, timestamp: 0 });
       if (transient) view.messages.push({ role: 'user', content: transient, timestamp: 0 });
@@ -1259,14 +1261,15 @@ export function createPiExtension(options: PiOptions = {}) {
       parameters: tool.schema,
       executionMode: 'sequential',
       async execute(callId: string, args: Host, signal: AbortSignal | undefined, _update: unknown, ctx: Host) {
-        const actionName = validatePenroContextArgs(args);
+        const parsed = parsePenroContextArgs(args);
+        const actionName = parsed.action;
         const core = coreFor(ctx);
         const snap = snapshot(ctx);
         const view = snap && exchangeDetailed(snap, core, { fallback: fallbackState });
         notifyDegraded(ctx, core);
         if (actionName === 'find') {
           const self = core.view().find((n) => n.messages?.some((m) => m.calls?.includes(callId)));
-          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(args.queries)) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.'}`;
+          const text = `self_id: ${self?.id ?? 'unavailable'}\n${formatHits(core.find(parsed.queries as string[])) || 'No matching current groups. Try a shorter case-sensitive literal from a completed group.'}`;
           return { content: [{ type: 'text', text }], details: { status: 'context_lookup', self_id: self?.id } };
         }
         if (signal?.aborted || ctx.signal?.aborted) throw Error('Replacement was cancelled. Context unchanged.');
@@ -1279,7 +1282,7 @@ export function createPiExtension(options: PiOptions = {}) {
         const assistant = row?.sourceEntry?.id;
         if (typeof assistant !== 'string' || !replaceCall(storedMessage(ctx, assistant), callId, args))
           throw Error('Replacement must be the current top-level assistant call. Context unchanged.');
-        const intent = core.prepareHosted(args.changes, { host: 'pi', callId, assistant: assistant + ':0' });
+        const intent = core.prepareHosted(parsed.changes as Replacement[], { host: 'pi', callId, assistant: assistant + ':0' });
         run.replacement = { intent, file, assistant, turn: run.turn, signal: signal ?? ctx.signal };
         return { content: [{ type: 'text', text: intent.text }], details: { status: 'prepared', id: intent.id } };
       },

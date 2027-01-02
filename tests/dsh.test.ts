@@ -1034,6 +1034,34 @@ test('DSH isolation, reload disposers, owner auth, watermarked hydration, and ur
   assert.equal(dec2.messages.length, 0, 'back-to-back tail notice must not stack');
 });
 
+test('DSH footer notice kind ignores urgent words outside the notice header', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, routes, createSession, runPreStep } = createFakeCordis();
+  createDshPlugin({ dshHome: directory, reserveTokens: 16384 }).apply(ctx);
+  const statusRoute = routes.get('/api/penro-loop/status')!;
+  const session = createSession('dsh-notice-kind', workspace, 144384);
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  session.append('user/message', userMsg('a'), { surfaceOp: 'append' });
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: assistantMsg([{ type: 'text', text: 'urgent ' + 'b'.repeat(40000) }]),
+    usage: { inputTokens: 12000, outputTokens: 100 },
+  }, { surfaceOp: 'append' });
+  session.append('user/message', userMsg('c'), { surfaceOp: 'append' });
+  let notice: AnyObj | undefined;
+  for (let turn = 2; turn <= 14 && !notice; turn++) {
+    const dec = await runPreStep(agent, [], turn, 1);
+    if (dec.messages.length) notice = dec.messages.at(-1);
+  }
+  assert.ok(notice, 'expected a normal context notice');
+  const text = JSON.stringify(notice);
+  assert.match(text, /<penro_notice>/);
+  assert.match(text, /urgent/i);
+  const snap = await callRoute(statusRoute, 'GET', '/api/penro-loop/status?sessionId=dsh-notice-kind');
+  assert.equal(snap.json.noticeKind, 'notice');
+});
+
 test('DSH client script resets busy and guards stale actions across session switches', () => {
   const source = readFileSync(join(process.cwd(), 'integrations', 'dsh-client.js'), 'utf8');
   assert.match(source, /const actionGenRef = useRef\(0\)/);
@@ -1048,16 +1076,59 @@ test('DSH penro_context reports actionable errors when queries and changes are m
   const penroTool = tools.get('penro_context')!;
   const session = createSession('dsh-arg-check', workspace);
   const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  for (const [args, pattern] of [
+    [{ action: 'replace', queries: ['old'], changes: [] }, /action="replace" requires "changes", not "queries"/],
+    [{ action: 'find', changes: [{ start_id: 'r000001', text: 'x' }] }, /action="find" requires "queries", not "changes"/],
+    [{ action: 'find', queries: ['old'], changes: [{ start_id: 'r000001', text: 'x' }] }, /omit "changes" when action is "find"/],
+    [{ action: 'replace', queries: ['old'], changes: [{ start_id: 'r000001', text: 'x' }] }, /omit "queries" when action is "replace"/],
+    [{ action: 'find', queries: ['old'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
+  ] as const) {
+    await assert.rejects(penroTool.execute(args, { callId: 'c1', agent }), pattern);
+  }
+  for (const changes of [null, []] as const) {
+    const findArgs = Object.freeze({ action: 'find', queries: ['old'], changes });
+    assert.equal((await penroTool.execute(findArgs, { callId: 'c-find', agent })).status, 'context_lookup');
+    assert.equal(findArgs.changes, changes);
+  }
   await assert.rejects(
-    penroTool.execute({ action: 'replace', queries: ['old'], changes: [] }, { callId: 'c1', agent }),
-    /omit "queries" when action is "replace"/,
+    penroTool.execute(Object.assign(Object.create({ queries: ['old'] }), { action: 'find' }), { callId: 'inh-find', agent }),
+    /Supply 1–8 nonempty literal search phrases/,
   );
   await assert.rejects(
-    penroTool.execute({ action: 'find', queries: ['old'], changes: [] }, { callId: 'c2', agent }),
-    /omit "changes" when action is "find"/,
+    penroTool.execute(Object.assign(Object.create({ changes: [{ start_id: 'r000001', text: 'leaked' }] }), { action: 'replace' }), { callId: 'inh-replace', agent }),
+    /No selected changes/,
   );
-  await assert.rejects(
-    penroTool.execute({ action: 'find', queries: ['old'], extra: true }, { callId: 'c3', agent }),
-    /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/,
-  );
+});
+
+test('DSH penro_context accepts strict-schema replace placeholders and false/null optional flags', async (t) => {
+  const { workspace, directory } = tmpSession(t);
+  const { ctx, tools, emit, createSession, execution, runPreStep } = createFakeCordis();
+  let capturedCore: PenroLoop | undefined;
+  createDshPlugin({ dshHome: directory, onCore: core => capturedCore = core }).apply(ctx);
+  const penroTool = tools.get('penro_context')!;
+  const session = createSession('dsh-placeholder-replace', workspace);
+  const agent = { session, options: { provider: 'mock', model: 'gpt-6-astra' } };
+  await emit('agent/created', { agent, source: 'startup' });
+  session.append('user/message', userMsg('Old task'), { surfaceOp: 'append' });
+  session.append('assistant/message', { turn: 1, step: 1, message: assistantMsg([{ type: 'text', text: 'Verbose log output' }]) }, { surfaceOp: 'append' });
+  await runPreStep(agent, [userMsg('Compact old work')], 2, 1);
+  const findArgs = Object.freeze({ action: 'find', queries: ['Verbose log output'], changes: [] });
+  const findCall = startTool(session, 2, 1, 'pc_find_ph', 'penro_context', findArgs);
+  const lookup = await penroTool.execute(findArgs, execution(agent, findCall));
+  assert.equal(lookup.status, 'context_lookup');
+  finishTool(session, findCall, lookup.text);
+  await runPreStep(agent, [], 2, 2);
+  const targetId = capturedCore!.find(['Verbose log output'])[0].id;
+  const replaceArgs = {
+    action: 'replace',
+    queries: null,
+    changes: [{ start_id: targetId, end_id: null, text: 'Logs summarized.', correction: false, override: false }],
+  };
+  const replaceCall = startTool(session, 2, 2, 'pc_replace_ph', 'penro_context', replaceArgs);
+  const prepared = await penroTool.execute(replaceArgs, execution(agent, replaceCall));
+  assert.equal(prepared.status, 'prepared');
+  finishTool(session, replaceCall, prepared.text);
+  await runPreStep(agent, [], 2, 3);
+  assert.equal(session.batchAppends, 1);
+  assert.equal(capturedCore!.status().local_compaction_count, 1);
 });

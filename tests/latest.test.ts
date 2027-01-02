@@ -143,7 +143,10 @@ test('experimental guards summary rewrites and supports tail corrections while l
   ];
   const [oldLatest] = latestLoop.sync(raw);
   const beforeLatest = latestLoop.replace([{ start_id: oldLatest.id, text: 'count 41' }]).messages;
-  assert.throws(() => latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42', correction: true }]), /Invalid range/);
+  assert.throws(
+    () => latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42', correction: true }]),
+    /requires the experimental preset/,
+  );
   const afterLatest = latestLoop.replace([{ start_id: beforeLatest[0].id, text: 'count 42' }]).messages;
   assert.equal(afterLatest.length, beforeLatest.length);
   assert.match(afterLatest[0].text!, /^count 42/);
@@ -244,6 +247,10 @@ test('shell reads preserve Windows drive, relative, and UNC paths while respecti
   const uncRoot = String.raw`\\server\share\.penro\own`;
   assert.deepEqual(
     readTargets('bash', JSON.stringify({ command: `cat ${uncRoot}\\tool-out\\t01.txt` }), uncRoot),
+    ['tool-out/t01.txt'],
+  );
+  assert.deepEqual(
+    readTargets('bash', JSON.stringify({ command: String.raw`cat \\SERVER\Share\.penro\own\tool-out\t01.txt` }), uncRoot),
     ['tool-out/t01.txt'],
   );
   assert.deepEqual(targets(`cat "${file.replace('own', 'other')}"`), []);
@@ -417,6 +424,13 @@ test('here-strings, tee outputs, other-session offloads, inherited correction pr
   assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\other\\tool-out\\t01.txt' }), 'C:\\repo\\.penro\\own'), []);
   assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\repo\\.penro\\own\\..\\tool-out\\t01.txt' }), 'C:\\repo\\.penro\\own'), []);
   assert.deepEqual(readTargets('read', JSON.stringify({ path: '.penro\\history.txt' }), 'C:\\repo\\.penro\\own'), ['history.txt']);
+  assert.deepEqual(readTargets('bash', JSON.stringify({ command: 'cat "c:/work files/.penro/own/history.txt"' }), 'C:\\Work Files\\.penro\\own'), ['history.txt']);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: '/repo/.penro/history.txt' }), '/opt/agent/penro-loop/sess-1'), ['history.txt']);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: '/repo/.penro/catalog/a.md' }), '/opt/agent/penro-loop/sess-1'), ['catalog/a.md']);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: '/other-session/tool-out/t01.txt' }), '/repo/.penro/own'), []);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\other\\tool-out\\t01.txt' }), 'C:\\Work Files\\.penro\\own'), []);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:\\other\\.penro\\two\\history.txt' }), 'C:\\Work Files\\.penro\\own'), []);
+  assert.deepEqual(readTargets('read', JSON.stringify({ path: 'C:/other/.penro/two/catalog/a.md' }), 'C:\\Work Files\\.penro\\own'), []);
 
   for (const preset of ['paper-v1', 'latest'] as const) {
     const est = new SessionEstimators(preset);
@@ -519,4 +533,21 @@ test('experimental excess reread reports cannot borrow weight from future offloa
   est.registerReread(NaN);
   for (let i = 0; i < 9; i++) est.registerOffload();
   assert.equal(est.getOffloadPrior(), 11 / 20);
+});
+
+test('offload guards non-string bash commands and keeps paper-v1 backslash behavior frozen', (t) => {
+  for (const preset of ['paper-v1', 'latest'] as const) {
+    const loop = new PenroLoop({ ...session(t), preset, tokenEstimator: length });
+    for (const command of [42, null, [], {}, true] as unknown[]) {
+      assert.doesNotThrow(() => loop.maybeOffloadToolOutput({
+        toolName: 'bash', text: 'x'.repeat(8000), command: command as unknown as string,
+      }));
+    }
+    assert.ok(loop.maybeOffloadToolOutput({ toolName: 'bash', text: 'x'.repeat(8000), command: 'echo ok' }));
+    const backslash = loop.maybeOffloadToolOutput({
+      toolName: 'bash', text: 'x'.repeat(8000), command: String.raw`type .penro\history.txt`,
+    });
+    if (preset === 'paper-v1') assert.ok(backslash);
+    else assert.equal(backslash, undefined);
+  }
 });

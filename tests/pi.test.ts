@@ -213,7 +213,7 @@ for (const modern of [true, false])
     assert.equal(Object.getOwnPropertyDescriptor(tool, 'parameters')?.get, undefined);
     assert.equal(tool.name, 'penro_context');
     assert.doesNotMatch(JSON.stringify(tool.parameters), /"(oneOf|const|not)":/);
-    assert.deepEqual(tool.parameters.properties.changes.items.properties.text, {
+    assert.deepEqual(tool.parameters.properties.changes.anyOf[0].items.properties.text, {
       anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }],
       description: 'Concise plain-text summary, or null to delete the range.',
     });
@@ -222,8 +222,10 @@ for (const modern of [true, false])
       [null, /expected an object with action/],
       [{ action: 'find', queries: ['x'], extra: true }, /unexpected field\(s\) "extra" \(allowed: action, queries, changes\)/],
       [{ action: 'replace' }, /No selected changes/],
-      [{ action: 'find', queries: ['x'], changes: [] }, /omit "changes" when action is "find"/],
-      [{ action: 'replace', queries: ['x'], changes: [] }, /omit "queries" when action is "replace"/],
+      [{ action: 'find', changes: [{ start_id: 'r000001', text: 'x' }] }, /action="find" requires "queries", not "changes"/],
+      [{ action: 'find', queries: ['x'], changes: [{ start_id: 'r000001', text: 'x' }] }, /omit "changes" when action is "find"/],
+      [{ action: 'replace', queries: ['x'], changes: [] }, /requires "changes", not "queries"/],
+      [{ action: 'replace', queries: ['x'], changes: [{ start_id: 'r000001', text: 'x' }] }, /omit "queries" when action is "replace"/],
     ] as const) await assert.rejects(tool.execute('bad', invalid, null, null, ctx), pattern);
     messages.push(
       { role: 'system', content: 'prefix' },
@@ -295,14 +297,14 @@ for (const modern of [true, false])
     fire('turn_start');
     fire('context', { messages });
     for (const field of ['correction', 'override']) {
-      const item = registered.properties.changes.items;
-      assert.equal(item.properties[field].type, 'boolean');
+      const item = registered.properties.changes.anyOf[0].items;
+      assert.deepEqual(item.properties[field].anyOf, [{ type: 'boolean' }, { type: 'null' }]);
       assert.ok(!item.required.includes(field));
       const change = { start_id: core.view()[0].id, text: 'new', [field]: true };
       messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: field, name: tool.name,
         arguments: { action: 'replace', changes: [change] } }] });
       await assert.rejects(tool.execute(field, { action: 'replace', changes: [change] }, null, null, ctx),
-        modern ? /Invalid range/ : /cannot verify a final tool result/);
+        modern ? /requires the experimental preset/ : /cannot verify a final tool result/);
       messages.pop();
     }
     assert.match(await command.handler('preset experimental', ctx), /experimental active/);
@@ -451,6 +453,32 @@ test('Pi footer alone reflects transient notices on a host without newer hooks',
   assert.match(statuses.at(-1)!, /63K\/80K \(peak 63K\).* · (?:notice|urgent)$/);
   hooks.session_compact({}, ctx);
   assert.doesNotMatch(statuses.at(-1)!, /(?:notice|urgent)/);
+});
+
+test('Pi footer notice kind ignores urgent words outside the notice header', (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  const statuses: string[] = [];
+  const ctx = { cwd: o.workspace, model: { contextWindow: 128000 }, ui: { setStatus: (_: string, text: string) => statuses.push(text) } };
+  createPiExtension({ agentDir: o.workspace, tokenEstimator: s => s.length })({
+    on(name: string, handler: Function) {
+      if (['model_select', 'session_shutdown', 'message_end'].includes(name)) throw Error('unsupported');
+      hooks[name] = handler;
+    },
+    registerTool: () => {},
+  });
+  const messages = [
+    { role: 'user', content: 'a' },
+    { role: 'assistant', content: 'urgent ' + 'b'.repeat(40000), usage: { input: 12000, output: 39 } },
+    { role: 'user', content: 'c' },
+  ];
+  hooks.session_start({}, ctx);
+  hooks.turn_end({ message: messages[1] }, ctx);
+  hooks.context({ messages }, ctx);
+  const result = hooks.context({ messages }, ctx);
+  assert.match(result.messages.at(-1).content, /<penro_notice>/);
+  assert.match(result.messages.at(-1).content, /urgent/i);
+  assert.match(statuses.at(-1)!, /· notice$/);
 });
 
 test('phantom length only for small interrupted replies with real headroom', () => {
@@ -621,6 +649,57 @@ test('Pi appends a factual correction without rewriting the prefix or recording 
   assert.match(next.at(-2).content, /Correction.*42 rows/);
   assert.match(next.at(-1).content, /penro_receipt/);
   assert.equal(core.status().compaction_count, 1);
+});
+
+test('Pi penro_context accepts strict-schema placeholders and ignores inherited payloads', async (t) => {
+  const o = session(t);
+  const hooks: Record<string, Function> = {};
+  let core!: PenroLoop, tool: any;
+  const messages: any[] = [
+    { role: 'assistant', content: 'Verbose findings from old task' },
+    { role: 'user', content: 'Current task' },
+  ];
+  const ctx = { cwd: o.workspace, sessionManager: persistedPi(o, messages), model: { contextWindow: 128000 } };
+  createPiExtension({ preset: 'latest', agentDir: o.workspace, onCore: c => core = c, tokenEstimator: s => s.length })({
+    on: (name: string, handler: Function) => hooks[name] = handler,
+    registerTool: (value: unknown) => tool = value,
+    registerCommand() {},
+  });
+  hooks.session_start({}, ctx);
+  hooks.agent_start({}, ctx);
+  hooks.turn_start({}, ctx);
+  hooks.context({ messages }, ctx);
+  for (const changes of [null, []] as const) {
+    const args = Object.freeze({ action: 'find', queries: ['Verbose findings'], changes });
+    const res = await tool.execute('find-placeholder', args, null, null, ctx);
+    assert.equal(res.details.status, 'context_lookup');
+    assert.match(res.content[0].text, /Verbose findings/);
+    assert.equal(args.changes, changes);
+  }
+  await assert.rejects(
+    tool.execute('inh-find', Object.assign(Object.create({ queries: ['Verbose findings'] }), { action: 'find' }), null, null, ctx),
+    /Supply 1–8 nonempty literal search phrases/,
+  );
+  await assert.rejects(
+    tool.execute('inh-replace', Object.assign(Object.create({ changes: [{ start_id: core.view()[0].id, text: 'leaked' }] }), { action: 'replace' }), null, null, ctx),
+    /No selected changes/,
+  );
+  const id = core.find(['Verbose findings'])[0].id;
+  const args = Object.freeze({ action: 'replace', queries: null, changes: Object.freeze([
+    Object.freeze({ start_id: id, end_id: null, text: 'Condensed findings', correction: false, override: false }),
+  ]) });
+  const message = { role: 'assistant', content: [{ type: 'toolCall', id: 'ph', name: tool.name, arguments: args }] };
+  messages.push(message);
+  hooks.message_end({ message }, ctx);
+  const res = await tool.execute('ph', args, null, null, ctx);
+  assert.equal(res.details.status, 'prepared');
+  assert.equal(args.queries, null);
+  messages.push({ role: 'toolResult', toolName: tool.name, toolCallId: 'ph', isError: false, content: res.content });
+  hooks.turn_end(boundary(messages, 2, [3]), ctx);
+  hooks.turn_start({}, ctx);
+  const projected = hooks.context({ messages }, ctx).messages;
+  assert.ok(projected.some((m: any) => /<penro_summary/.test(m.content) && /Condensed findings/.test(m.content)));
+  hooks.session_shutdown({}, ctx);
 });
 
 for (const preset of ['latest', 'paper-v1'] as const)

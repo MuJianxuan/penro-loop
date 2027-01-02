@@ -239,6 +239,15 @@ type NoticeDecision = {
   targetNetK: number;
   pricingLimited?: boolean;
 };
+export type NoticeKind = '' | 'notice' | 'urgent';
+
+/** Classify a rendered transient notice from its header line only (never historical map excerpts). */
+export function classifyNoticeKind(text?: string): NoticeKind {
+  if (!text) return '';
+  const firstLine = text.replace(/^<penro_notice>\s*/, '').split('\n', 1)[0] ?? '';
+  return /^Context space is low\b/i.test(firstLine) ? 'urgent' : 'notice';
+}
+
 export function renderContextNotice(
   decision: NoticeDecision,
   map: NaturalMapResult,
